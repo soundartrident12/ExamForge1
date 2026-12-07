@@ -1,0 +1,117 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-paper: #f6f1e7;
+  --color-paper-deep: #ece3d3;
+  --color-ink: #1c1917;
+  --color-ember: #9a3412;
+  --color-ember-soft: #fed7aa;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
+  --font-serif: Georgia, "Times New Roman", Times, serif;
+}
+
+:root {
+  --paper: #f6f1e7;
+  --ink: #1c1917;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--paper);
+  background-image:
+    radial-gradient(circle at 12% 8%, rgba(154, 52, 18, 0.055), transparent 28rem),
+    radial-gradient(circle at 88% 0%, rgba(15, 118, 110, 0.05), transparent 24rem),
+    linear-gradient(rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0));
+}
+
+::selection {
+  background: #fdba74;
+  color: #431407;
+}
+
+.font-serif {
+  font-family: var(--font-serif);
+}
+
+.paper-sheet {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.92)),
+    #fffdf8;
+  border: 1px solid #e7dfd1;
+  box-shadow:
+    0 1px 2px rgba(28, 25, 23, 0.05),
+    0 18px 50px -24px rgba(28, 25, 23, 0.28);
+}
+
+.paper-rule {
+  border-top: 1px solid #d6cdbd;
+}
+
+.grain {
+  position: relative;
+}
+
+.grain::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  opacity: 0.22;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.13'/%3E%3C/svg%3E");
+  mix-blend-mode: multiply;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-rise {
+  animation: rise 0.45s ease-out both;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -400px 0;
+  }
+  100% {
+    background-position: 400px 0;
+  }
+}
+
+.skeleton {
+  background: linear-gradient(90deg, #ece5d8 25%, #f8f3e9 50%, #ece5d8 75%);
+  background-size: 800px 100%;
+  animation: shimmer 1.8s infinite linear;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  .paper-sheet {
+    border: 0 !important;
+    box-shadow: none !important;
+    background: #fff !important;
+  }
+
+  .print-break {
+    break-before: page;
+  }
+}

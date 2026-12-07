@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.env
+
+# Backend runtime data
+backend/storage/uploads/*
+backend/storage/generated/*
+!backend/storage/uploads/.gitkeep
+!backend/storage/generated/.gitkeep
+backend/test_artifacts/
+*.sqlite3
+
+# Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*.local
+
+# Test database cluster (optional local fallback)
+.pgtest/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
