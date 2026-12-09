@@ -285,7 +285,7 @@ class _TextChunk:
     text: str
 
 
-def _make_chunks(pdf: ExtractedPdf, max_chars: int = 6000) -> list[_TextChunk]:
+def _make_chunks(pdf: ExtractedPdf, max_chars: int = 4000) -> list[_TextChunk]:
     chunks: list[_TextChunk] = []
     buffer: list[str] = []
     start_page: int | None = None
@@ -344,7 +344,24 @@ async def segment_units(pdf: ExtractedPdf) -> SegmentationResult:
     chunks = _make_chunks(pdf)
     if not chunks:
         raise UnitSegmentationError("Could not build text chunks from the PDF")
-    previews = [(chunk.index, chunk.start_page, chunk.end_page, chunk.text[:2200]) for chunk in chunks]
+    def compact_preview(text: str, limit: int = 800) -> str:
+        """Keep headings and the end of a chunk without resending its body."""
+        text = text.strip()
+        if len(text) <= limit:
+            return text
+        head = 520
+        tail = limit - head - 32
+        return f"{text[:head]}\n[...middle omitted...]\n{text[-tail:]}"
+
+    previews = [
+        (
+            chunk.index,
+            chunk.start_page,
+            chunk.end_page,
+            compact_preview(chunk.text),
+        )
+        for chunk in chunks
+    ]
 
     try:
         generator = get_generator()

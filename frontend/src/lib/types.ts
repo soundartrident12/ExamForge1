@@ -12,6 +12,7 @@ export interface UnitSummary {
   char_count: number;
   page_start: number;
   page_end: number;
+  topics: { title: string; subtopics: string[] }[];
 }
 
 export interface UnitProgress {
@@ -95,6 +96,8 @@ export interface PaperDetail {
   questions: Question[];
   created_at: string;
   completed_at: string | null;
+  selected_units: number[];
+  selected_topics: Record<string, string[]>;
 }
 
 export interface PaperStatusResponse {
@@ -129,6 +132,8 @@ export interface AnswerKeyResponse {
   exam_title: string;
   max_marks: number;
   logo_data: string | null;
+  selected_units: number[];
+  selected_topics: Record<string, string[]>;
   entries: AnswerKeyEntry[];
 }
 
@@ -148,6 +153,8 @@ export interface HealthResponse {
   status: "ok" | "degraded";
   database: boolean;
   openrouter_configured: boolean;
+  groq_configured: boolean;
+  provider_configured: boolean;
   ai_mode: "openrouter" | "mock";
   model: string;
   version: string;
@@ -173,6 +180,8 @@ export interface CreatePaperMetadata {
   difficulty?: Difficulty;
   institution_name?: string;
   exam_title?: string;
+  selected_units?: number[];
+  selected_topics?: Record<string, string[]>;
 }
 
 export interface AnswerUpdate {

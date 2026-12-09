@@ -24,9 +24,9 @@ import {
   answerKeyDownloadUrl,
   getAnswerKey,
   getPaper,
-  getPaperStatus,
   questionPaperDocxDownloadUrl,
   questionPaperDownloadUrl,
+  paperStreamUrl,
   regenerateQuestion,
   retryPaper,
 } from "@/lib/api";
@@ -76,6 +76,8 @@ export function PaperWorkspace() {
     question: Question;
     answer?: Answer;
   } | null>(null);
+  const [unitFilter, setUnitFilter] = useState<string>("all");
+  const [partFilter, setPartFilter] = useState<string>("all");
 
   const loadFull = useCallback(async () => {
     const detail = await getPaper(paperId);
@@ -136,55 +138,98 @@ export function PaperWorkspace() {
     };
   }, [paperId]);
 
+  const paperStatus = paper?.status;
+
   useEffect(() => {
-    if (!paper || paper.status === "ready" || paper.status === "failed") return;
-    let cancelled = false;
-    let timer: number | undefined;
-
-    const poll = async () => {
-      try {
-        const status = await getPaperStatus(paperId);
-        if (cancelled) return;
-        setPaper((current) =>
-          current
-            ? {
-                ...current,
-                status: status.status,
-                progress: status.progress,
-                error_message: status.error_message,
-              }
-            : current,
+    const currentStatus = paperStatus;
+    if (!currentStatus || currentStatus === "ready" || currentStatus === "failed") return;
+    const source = new EventSource(paperStreamUrl(paperId));
+    const onUnitStarted = (event: MessageEvent<string>) => {
+      const data = JSON.parse(event.data) as { unit_number?: number; message?: string };
+      setPaper((current) => current ? {
+        ...current,
+        progress: {
+          ...current.progress,
+          stage: "generating",
+          message: data.message || null,
+          units: current.progress.units.map((unit) =>
+            unit.unit === data.unit_number ? { ...unit, status: "generating" as const, error: null } : unit,
+          ),
+        },
+      } : current);
+    };
+    const onUnitCompleted = (event: MessageEvent<string>) => {
+      const data = JSON.parse(event.data) as {
+        unit_number?: number;
+        questions: Array<{ question?: Question; answer: Answer } & Partial<Question>>;
+      };
+      const incoming = data.questions.map((item) => {
+        const question = item.question || (item as Question);
+        return {
+          question: {
+            ...question,
+            id: question.id || `${paperId}-${question.question_number}-${question.variant}`,
+            position: question.position || question.question_number,
+          } as Question,
+          answer: item.answer,
+        };
+      });
+      setPaper((current) => {
+        if (!current) return current;
+        const byKey = new Map(current.questions.map((item) => [keyFor(item), item]));
+        incoming.forEach(({ question }) => byKey.set(keyFor(question), question));
+        const units = current.progress.units.map((unit) =>
+          unit.unit === data.unit_number
+            ? { ...unit, status: "done" as const, error: null }
+            : unit,
         );
-        if (status.status === "ready") {
-          await loadFull();
-          return;
-        }
-        if (status.status === "failed") {
-          return;
-        }
-      } catch (pollError) {
-        if (!cancelled) {
-          pushToast(
-            pollError instanceof Error
-              ? pollError.message
-              : "Could not refresh generation progress.",
-            "error",
-          );
-        }
-      }
-      if (!cancelled) {
-        timer = window.setTimeout(poll, 1800);
-      }
+        const done = units.filter((unit) => unit.status === "done").length;
+        return {
+          ...current,
+          questions: [...byKey.values()].sort((a, b) => a.question_number - b.question_number),
+          progress: {
+            ...current.progress,
+            percent: units.length ? Math.min(83, 3 + Math.round((done / units.length) * 80)) : current.progress.percent,
+            message: data.unit_number ? `Unit ${data.unit_number} complete` : current.progress.message,
+            units,
+          },
+        };
+      });
     };
-
-    timer = window.setTimeout(poll, 1200);
-    return () => {
-      cancelled = true;
-      if (timer) window.clearTimeout(timer);
+    const onCompleted = () => {
+      source.close();
+      void loadFull();
     };
-  }, [paper?.status, paperId, loadFull, pushToast, paper]);
+    const onFailed = (event: MessageEvent<string>) => {
+      const data = JSON.parse(event.data) as { message?: string; failed_units?: number[] };
+      source.close();
+      setPaper((current) => current ? {
+        ...current,
+        status: "failed",
+        error_message: data.message || "Generation failed",
+        progress: {
+          ...current.progress,
+          stage: "failed",
+          units: current.progress.units.map((unit) =>
+            data.failed_units?.includes(unit.unit)
+              ? { ...unit, status: "failed" as const, error: data.message || null }
+              : unit,
+          ),
+        },
+      } : current);
+    };
+    source.addEventListener("unit_started", onUnitStarted);
+    source.addEventListener("unit_completed", onUnitCompleted);
+    source.addEventListener("paper_completed", onCompleted);
+    source.addEventListener("paper_failed", onFailed);
+    source.onerror = () => {
+      // EventSource automatically reconnects; the backend replays completed units.
+    };
+    return () => source.close();
+  }, [paperStatus, paperId, loadFull]);
 
   async function handleRetry() {
+    if (retrying) return;
     setRetrying(true);
     try {
       await retryPaper(paperId);
@@ -192,7 +237,7 @@ export function PaperWorkspace() {
       setPaper(refreshed);
       setAnswerKey(null);
       setError(null);
-      pushToast("Generation restarted.", "info");
+      pushToast("Retrying failed units. Completed units are kept.", "info");
     } catch (retryError) {
       pushToast(
         retryError instanceof Error ? retryError.message : "Could not retry generation.",
@@ -335,6 +380,23 @@ export function PaperWorkspace() {
 
   const notReady = paper.status === "queued" || paper.status === "processing";
   const isReady = paper.status === "ready";
+  const hasLivePreview = paper.questions.length > 0;
+  const visibleQuestions = paper.questions.filter(
+    (question) =>
+      (unitFilter === "all" || String(question.unit_number) === unitFilter) &&
+      (partFilter === "all" || question.part === partFilter),
+  );
+  const visiblePaper = { ...paper, questions: visibleQuestions };
+  const visibleAnswerKey = answerKey
+    ? {
+        ...answerKey,
+        entries: answerKey.entries.filter(
+          (entry) =>
+            (unitFilter === "all" || String(entry.question.unit_number) === unitFilter) &&
+            (partFilter === "all" || entry.question.part === partFilter),
+        ),
+      }
+    : null;
 
   return (
     <div className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
@@ -428,7 +490,7 @@ export function PaperWorkspace() {
               className="inline-flex items-center gap-2 rounded-lg bg-stone-900 px-4 py-2.5 text-xs font-semibold text-amber-50 transition hover:bg-stone-800 disabled:opacity-60"
             >
               <RotateCcw className={`h-4 w-4 ${retrying ? "animate-spin" : ""}`} />
-              {retrying ? "Restarting…" : "Retry generation"}
+              {retrying ? "Retrying failed units…" : "Retry failed units"}
             </button>
             <Link
               href="/"
@@ -440,7 +502,7 @@ export function PaperWorkspace() {
         </div>
       ) : null}
 
-      {isReady ? (
+      {isReady || hasLivePreview ? (
         <>
           <div className="no-print mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-stone-300">
             <div className="flex gap-1">
@@ -474,19 +536,47 @@ export function PaperWorkspace() {
               Individual questions can be regenerated
             </p>
           </div>
+          <div className="no-print mt-4 flex flex-wrap items-center gap-2">
+            <label className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+              Unit
+              <select
+                className="ml-2 rounded-md border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                value={unitFilter}
+                onChange={(event) => setUnitFilter(event.target.value)}
+              >
+                <option value="all">All units</option>
+                {(paper.selected_units.length ? paper.selected_units : [1, 2, 3, 4, 5]).map((unit) => (
+                  <option key={unit} value={unit}>Unit {unit}</option>
+                ))}
+              </select>
+            </label>
+            <label className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+              Part
+              <select
+                className="ml-2 rounded-md border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                value={partFilter}
+                onChange={(event) => setPartFilter(event.target.value)}
+              >
+                <option value="all">All parts</option>
+                <option value="A">Part A</option>
+                <option value="B">Part B</option>
+                <option value="C">Part C</option>
+              </select>
+            </label>
+          </div>
 
           <div className="mt-6">
             {tab === "paper" ? (
               <ExamPaper
-                paper={paper}
+                paper={visiblePaper}
                 regenerating={regenerating}
                 onRegenerate={(question) => void handleRegenerate(question)}
                 onEdit={handleEdit}
               />
             ) : answerKey ? (
               <AnswerKeyView
-                paper={paper}
-                answerKey={answerKey}
+                paper={visiblePaper}
+                answerKey={visibleAnswerKey || answerKey}
                 regenerating={regenerating}
                 onRegenerate={handleRegenerateFromKey}
                 onEdit={handleEditFromKey}

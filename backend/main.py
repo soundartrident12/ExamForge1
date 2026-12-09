@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import uuid
@@ -22,16 +23,16 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import delete, select, text
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 import generation_service
+import storage_service
 from ai_generator import AIConfigurationError, get_generator
 from config import settings
 from database import AsyncSessionLocal, dispose_db, get_session, init_db
-from docx_service import build_question_paper_docx, safe_docx_filename
 from logo_service import (
     MAX_LOGO_BYTES,
     detect_logo_mime,
@@ -50,10 +51,15 @@ from generation_service import (
     update_question,
 )
 from models import Document, DocumentUnit, Question, QuestionPaper
+from storage_service import (
+    ANSWER_KEY_PDF,
+    QUESTION_DOCX,
+    QUESTION_PDF,
+    StorageError,
+)
 from pdf_service import (
     PdfValidationError,
     extract_pdf,
-    safe_pdf_filename,
 )
 from schemas import (
     AnswerKeyResponse,
@@ -72,6 +78,7 @@ from schemas import (
     UnitSummary,
 )
 from unit_splitter import UnitSegmentationError, segment_units
+from sse import subscribe, unsubscribe
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,6 +93,13 @@ APP_VERSION = "1.0.0"
 async def lifespan(_: FastAPI):
     settings.ensure_directories()
     await init_db()
+    async with AsyncSessionLocal() as session:
+        try:
+            migrated = await storage_service.migrate_legacy_documents(session)
+            if any(migrated.values()):
+                logger.info("Storage migration summary: %s", migrated)
+        except Exception:  # noqa: BLE001 - never block startup on a migration
+            logger.exception("Legacy storage migration failed; data preserved")
     await generation_service.recover_interrupted_papers()
     logger.info(
         "Application started | AI mode=%s | model=%s | OpenRouter configured=%s",
@@ -232,6 +246,8 @@ async def health() -> HealthResponse:
         status="ok" if database_ok else "degraded",
         database=database_ok,
         openrouter_configured=settings.openrouter_configured,
+        groq_configured=settings.groq_configured,
+        provider_configured=settings.any_provider_configured,
         ai_mode=settings.ai_mode,
         model=settings.openrouter_model,
         version=APP_VERSION,
@@ -286,27 +302,37 @@ async def upload_document(
     if not contents.startswith(b"%PDF"):
         raise HTTPException(status_code=415, detail="The file is not a valid PDF.")
 
-    settings.ensure_directories()
-    stored_name = f"{uuid.uuid4().hex}.pdf"
-    stored_path = settings.upload_dir / stored_name
-    await asyncio.to_thread(stored_path.write_bytes, contents)
+    stored = await asyncio.to_thread(storage_service.save_syllabus_pdf, contents)
 
     try:
-        extracted = await asyncio.to_thread(extract_pdf, stored_path, settings.max_pdf_pages)
+        extracted = await asyncio.to_thread(
+            extract_pdf, stored.absolute_path, settings.max_pdf_pages
+        )
         segmentation = await segment_units(extracted)
+        generator = get_generator()
+        topic_results = {}
+        for detected_unit in segmentation.units:
+            topic_results[detected_unit.unit_number] = await generator.extract_topics(
+                detected_unit.unit_number,
+                detected_unit.title or f"Unit {detected_unit.unit_number}",
+                detected_unit.content,
+            )
     except (PdfValidationError, UnitSegmentationError):
-        stored_path.unlink(missing_ok=True)
+        storage_service.remove_file(stored.absolute_path)
         raise
     except Exception as exc:  # noqa: BLE001
-        stored_path.unlink(missing_ok=True)
+        storage_service.remove_file(stored.absolute_path)
         logger.exception("PDF ingestion failed for %s", filename)
         raise HTTPException(status_code=422, detail=f"Could not parse the PDF: {exc}") from exc
 
     document = Document(
         original_filename=filename[:255],
-        stored_path=str(stored_path),
+        stored_path=stored.relative_path,
+        relative_file_path=stored.relative_path,
+        stored_filename=stored.stored_filename,
+        mime_type=stored.mime_type,
         sha256=hashlib.sha256(contents).hexdigest(),
-        file_size=len(contents),
+        file_size=stored.file_size,
         page_count=extracted.page_count,
         subject_name=_clean_optional(subject_name) or _subject_fallback(filename),
         course_code=_clean_optional(course_code),
@@ -330,6 +356,13 @@ async def upload_document(
                 page_start=unit.page_start,
                 page_end=unit.page_end,
                 char_count=unit.char_count,
+                topics=[
+                    {
+                        "title": topic.title,
+                        "subtopics": topic.subtopics,
+                    }
+                    for topic in topic_results[unit.unit_number].topics
+                ],
             )
         )
     session.add(document)
@@ -364,6 +397,7 @@ async def upload_document(
                 char_count=unit.char_count,
                 page_start=unit.page_start,
                 page_end=unit.page_end,
+                topics=unit.topics or [],
             )
             for unit in sorted(document.units, key=lambda item: item.unit_number)
         ],
@@ -395,6 +429,32 @@ async def create_paper(
             status_code=422,
             detail="The document must contain detectable Units 1 through 5.",
         )
+    available_units = {unit.unit_number: unit for unit in document.units}
+    selected_units = sorted(set(payload.selected_units or available_units))
+    if not selected_units or not set(selected_units).issubset(available_units):
+        raise HTTPException(status_code=422, detail="Select at least one detected unit.")
+    selected_unit_rows = [available_units[number] for number in selected_units]
+    selected_topics = {
+        str(unit): list(dict.fromkeys(topics))
+        for unit, topics in (payload.selected_topics or {}).items()
+        if int(unit) in selected_units
+    }
+    if payload.selected_topics is None:
+        selected_topics = {
+            str(unit.unit_number): [
+                topic["title"]
+                for topic in (unit.topics or [])
+            ]
+            for unit in selected_unit_rows
+        }
+    selected_topics = {
+        str(unit): topics
+        for unit, topics in selected_topics.items()
+        if topics
+    }
+    if not selected_topics:
+        raise HTTPException(status_code=422, detail="Select at least one topic or subtopic.")
+    max_marks = 18 * len(selected_units)
 
     paper = QuestionPaper(
         document_id=document.id,
@@ -404,7 +464,7 @@ async def create_paper(
         course_code=_clean_optional(payload.course_code) or document.course_code,
         exam_date=_clean_optional(payload.exam_date) or document.exam_date,
         duration=_clean_optional(payload.duration) or document.duration or "3 Hours",
-        max_marks=90,
+        max_marks=max_marks,
         difficulty=payload.difficulty or document.difficulty or "Balanced",
         institution_name=_clean_optional(payload.institution_name)
         or document.institution_name
@@ -413,8 +473,12 @@ async def create_paper(
         or document.exam_title
         or settings.default_exam_title,
         logo_data=document.logo_data,
+        selected_units=selected_units,
+        selected_topics=selected_topics,
         status="queued",
-        progress=initial_progress(document.units),
+        progress=initial_progress(
+            [unit for unit in document.units if unit.unit_number in selected_units]
+        ),
         model_name="mock-generator" if settings.ai_mode == "mock" else settings.openrouter_model,
     )
     session.add(paper)
@@ -465,6 +529,61 @@ async def get_paper_status(paper_id: uuid.UUID, session: SessionDep) -> PaperSta
     )
 
 
+@app.get("/api/papers/{paper_id}/stream", tags=["papers"])
+async def stream_paper(paper_id: uuid.UUID, session: SessionDep) -> StreamingResponse:
+    paper = await _load_paper(session, paper_id)
+    queue = subscribe(paper_id)
+    questions = await _load_questions(session, paper_id, with_answers=True)
+
+    def question_payload(question: Question) -> dict:
+        return {
+            "question": question_out(question).model_dump(mode="json"),
+            "answer": answer_out(question).model_dump(mode="json"),
+        }
+
+    completed_units: dict[int, list[dict]] = {}
+    for question in questions:
+        completed_units.setdefault(question.unit_number, []).append(question_payload(question))
+
+    async def events():
+        try:
+            for unit_number in sorted(completed_units):
+                yield (
+                    "event: unit_completed\n"
+                    f"data: {json.dumps({'unit_number': unit_number, 'questions': completed_units[unit_number], 'replay': True})}\n\n"
+                ).encode()
+            if paper.status == "ready":
+                yield (
+                    "event: paper_completed\n"
+                    f"data: {json.dumps({'paper_id': str(paper.id), 'max_marks': paper.max_marks, 'replay': True})}\n\n"
+                ).encode()
+            elif paper.status == "failed":
+                yield (
+                    "event: paper_failed\n"
+                    f"data: {json.dumps({'paper_id': str(paper.id), 'message': paper.error_message or 'Generation failed', 'replay': True})}\n\n"
+                ).encode()
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    yield b": keep-alive\n\n"
+                    continue
+                yield (
+                    f"event: {event['event']}\n"
+                    f"data: {json.dumps(event['data'])}\n\n"
+                ).encode()
+                if event["event"] in ("paper_completed", "paper_failed"):
+                    break
+        finally:
+            unsubscribe(paper_id, queue)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get(
     "/api/papers/{paper_id}/answer-key",
     response_model=AnswerKeyResponse,
@@ -505,20 +624,48 @@ async def retry_paper(
             detail="Only failed papers can be retried. Ready papers can be edited question by question.",
         )
 
-    await session.execute(delete(Question).where(Question.paper_id == paper.id))
+    selected_units = paper.selected_units or [
+        unit.unit_number for unit in paper.document.units
+    ]
+    progress = dict(paper.progress or {})
+    unit_rows = [dict(row) for row in progress.get("units", [])]
+    seen = {row.get("unit") for row in unit_rows}
+    for unit in paper.document.units:
+        if unit.unit_number in selected_units and unit.unit_number not in seen:
+            unit_rows.append(
+                {
+                    "unit": unit.unit_number,
+                    "title": unit.title,
+                    "status": "pending",
+                    "error": None,
+                }
+            )
+    unit_rows.sort(key=lambda row: row.get("unit") or 0)
+    for row in unit_rows:
+        if row.get("unit") in selected_units:
+            # Completed units keep their "done" status; failed/pending retry.
+            if row.get("status") != "done":
+                row["status"] = "pending"
+                row["error"] = None
+
     paper.status = "queued"
     paper.error_message = None
     paper.question_paper_pdf_path = None
     paper.answer_key_pdf_path = None
     paper.started_at = None
     paper.completed_at = None
-    paper.progress = initial_progress(paper.document.units)
+    paper.progress = {
+        "stage": "queued",
+        "percent": 0,
+        "message": "Retrying failed units only",
+        "units": unit_rows,
+    }
     await session.commit()
     background_tasks.add_task(run_paper_generation, paper.id)
     return PaperCreatedOut(
         paper_id=paper.id,
         status=paper.status,
-        message="Generation restarted.",
+        message="Retrying failed units. Completed units are kept.",
     )
 
 
@@ -581,38 +728,117 @@ async def edit_question_endpoint(
     )
 
 
-async def _pdf_response(
+@app.patch(
+    "/api/papers/{paper_id}/answer-key/{question_number}",
+    response_model=RegenerateResponse,
+    tags=["papers"],
+)
+async def edit_answer_key_endpoint(
+    paper_id: uuid.UUID,
+    question_number: int,
+    payload: QuestionUpdateRequest,
+    session: SessionDep,
+) -> RegenerateResponse:
+    if payload.answer is None:
+        raise HTTPException(status_code=422, detail="Answer-key changes require an answer object.")
+    try:
+        question = await update_question(
+            session, paper_id, question_number, payload, payload.variant
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GenerationStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return RegenerateResponse(
+        question=question_out(question),
+        answer=answer_out(question),
+        message="Answer key updated.",
+    )
+
+
+async def _serve_paper_document(
     paper_id: uuid.UUID,
     session: AsyncSession,
-    *,
-    answer_key: bool,
+    document_type: str,
 ) -> FileResponse:
     paper = await _load_paper(session, paper_id)
     if paper.status != "ready":
-        raise HTTPException(status_code=409, detail="The generated PDFs are not ready yet.")
+        raise HTTPException(
+            status_code=409, detail="The generated documents are not ready yet."
+        )
     try:
-        q_path, a_path = await generation_service.ensure_pdfs(session, paper)
+        documents = await generation_service.ensure_documents(session, paper)
     except GenerationStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    path = a_path if answer_key else q_path
-    if not path.exists():
-        raise HTTPException(status_code=500, detail="Generated PDF file is missing.")
-    kind = "AnswerKey" if answer_key else "QuestionPaper"
-    filename = safe_pdf_filename(paper.subject_name, kind, paper.id)
+    row = documents.get(document_type)
+    path = storage_service.resolved_if_present(row)
+    if row is None or path is None:
+        raise HTTPException(
+            status_code=404, detail="The requested document file is missing."
+        )
     return FileResponse(
         path,
-        media_type="application/pdf",
-        filename=filename,
+        media_type=row.mime_type,
+        filename=row.original_filename,
         headers={"Cache-Control": "no-store"},
     )
 
 
+@app.get("/api/papers/{paper_id}/download/pdf", tags=["downloads"])
+async def download_paper_pdf(
+    paper_id: uuid.UUID, session: SessionDep
+) -> FileResponse:
+    return await _serve_paper_document(paper_id, session, QUESTION_PDF)
+
+
+@app.get("/api/papers/{paper_id}/download/docx", tags=["downloads"])
+async def download_paper_docx(
+    paper_id: uuid.UUID, session: SessionDep
+) -> FileResponse:
+    return await _serve_paper_document(paper_id, session, QUESTION_DOCX)
+
+
+@app.get("/api/papers/{paper_id}/download/answer-key", tags=["downloads"])
+async def download_paper_answer_key(
+    paper_id: uuid.UUID, session: SessionDep
+) -> FileResponse:
+    return await _serve_paper_document(paper_id, session, ANSWER_KEY_PDF)
+
+
+@app.get("/api/syllabus/{syllabus_id}/download", tags=["downloads"])
+async def download_syllabus(
+    syllabus_id: uuid.UUID, session: SessionDep
+) -> FileResponse:
+    document = await session.get(Document, syllabus_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Syllabus document not found")
+    try:
+        path = storage_service.resolve_document_path(document.relative_file_path)
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=404, detail="Syllabus file is not available."
+        ) from exc
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404, detail="Syllabus file is missing from storage."
+        )
+    return FileResponse(
+        path,
+        media_type=document.mime_type or "application/pdf",
+        filename=storage_service.safe_upload_filename(document.original_filename),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+# Backward-compatible export routes (older frontend builds still use them).
 @app.get("/api/export/{paper_id}/questions", tags=["downloads"])
 @app.get("/api/papers/{paper_id}/question-paper.pdf", include_in_schema=False)
 async def download_question_paper(
     paper_id: uuid.UUID, session: SessionDep
 ) -> FileResponse:
-    return await _pdf_response(paper_id, session, answer_key=False)
+    return await _serve_paper_document(paper_id, session, QUESTION_PDF)
 
 
 @app.get("/api/export/{paper_id}/answers", tags=["downloads"])
@@ -620,7 +846,7 @@ async def download_question_paper(
 async def download_answer_key(
     paper_id: uuid.UUID, session: SessionDep
 ) -> FileResponse:
-    return await _pdf_response(paper_id, session, answer_key=True)
+    return await _serve_paper_document(paper_id, session, ANSWER_KEY_PDF)
 
 
 @app.get("/api/export/{paper_id}/questions.docx", tags=["downloads"])
@@ -628,37 +854,12 @@ async def download_answer_key(
 async def download_question_paper_docx(
     paper_id: uuid.UUID, session: SessionDep
 ) -> FileResponse:
-    paper = await _load_paper(session, paper_id)
-    if paper.status != "ready":
-        raise HTTPException(
-            status_code=409, detail="The editable Word paper is not ready yet."
-        )
-    questions = await _load_questions(session, paper_id)
-    if not questions:
-        raise HTTPException(status_code=409, detail="No questions are available to export.")
-    path = settings.generated_dir / safe_docx_filename(paper.subject_name, paper.id)
-    try:
-        await asyncio.to_thread(build_question_paper_docx, paper, questions, path)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Word export failed for paper %s", paper_id)
-        raise HTTPException(
-            status_code=500, detail=f"Could not create the Word document: {exc}"
-        ) from exc
-    return FileResponse(
-        path,
-        media_type=(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ),
-        filename=safe_docx_filename(paper.subject_name, paper.id),
-        headers={"Cache-Control": "no-store"},
-    )
+    return await _serve_paper_document(paper_id, session, QUESTION_DOCX)
 
 
 @app.delete("/api/papers/{paper_id}", status_code=204, tags=["papers"])
 async def delete_paper(paper_id: uuid.UUID, session: SessionDep) -> None:
     paper = await _load_paper(session, paper_id)
-    for path_str in (paper.question_paper_pdf_path, paper.answer_key_pdf_path):
-        if path_str:
-            Path(path_str).unlink(missing_ok=True)
+    await storage_service.delete_paper_files(session, paper)
     await session.delete(paper)
     await session.commit()

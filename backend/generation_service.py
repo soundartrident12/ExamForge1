@@ -14,14 +14,34 @@ from sqlalchemy.orm import selectinload
 from ai_generator import AIConfigurationError, get_generator
 from config import settings
 from database import AsyncSessionLocal
-from models import AnswerKey, Document, DocumentUnit, Question, QuestionPaper
+from docx_service import build_question_paper_docx
+from models import (
+    AnswerKey,
+    Document,
+    DocumentUnit,
+    PaperDocument,
+    Question,
+    QuestionPaper,
+)
 from pdf_service import (
     AnswerData,
     ExamContext,
     ExamQuestionData,
     generate_answer_key_pdf,
     generate_question_paper_pdf,
-    safe_pdf_filename,
+)
+from storage_service import (
+    ANSWER_KEY_PDF,
+    QUESTION_DOCX,
+    QUESTION_PDF,
+    current_documents,
+    new_generated_path,
+    next_version,
+    register_paper_document,
+    remove_file,
+    resolve_document_path,
+    resolved_if_present,
+    stat_file,
 )
 from schemas import (
     AnswerDraft,
@@ -36,6 +56,7 @@ from schemas import (
     UnitGeneration,
     UnitProgress,
 )
+from sse import publish
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +64,8 @@ logger = logging.getLogger(__name__)
 class GenerationStateError(RuntimeError):
     pass
 
+
+DocumentRow = PaperDocument
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -121,17 +144,134 @@ def _set_unit_status(
     paper.progress = data
 
 
-def assemble_paper(generations: dict[int, UnitGeneration]) -> ExamPaperDraft:
+def _unit_draft_questions(
+    generation: UnitGeneration,
+    unit_number: int,
+    selected_units: list[int],
+    *,
+    legacy: bool = False,
+) -> list[DraftQuestion]:
+    """Build persisted rows for one unit.
+
+    Every unit contributes 3 MCQs, 1 short answer and exactly one either/or
+    pair whose two alternatives share a single question number. Part C starts
+    at 4N + 1 for N selected units, so five units use Q21-Q25.
+    """
+    unit_index = selected_units.index(unit_number)
     questions: list[DraftQuestion] = []
     position = 1
+    for index, mcq in enumerate(generation.mcqs):
+        questions.append(
+            DraftQuestion(
+                question_number=unit_index * 3 + index + 1,
+                part="A",
+                unit_number=unit_number,
+                kind="mcq",
+                marks=1,
+                text=mcq.question,
+                options=mcq.options,
+                bloom_level=mcq.bloom_level,
+                course_outcome=f"CO{unit_number}",
+                position=position,
+                answer=AnswerDraft(correct_option=mcq.correct_option, explanation=mcq.explanation),
+            )
+        )
+        position += 1
+    questions.append(
+        DraftQuestion(
+            question_number=(
+                16 + unit_index
+                if legacy
+                else 3 * len(selected_units) + unit_index + 1
+            ),
+            part="B",
+            unit_number=unit_number,
+            kind="short",
+            marks=5,
+            text=generation.short_question.question,
+            bloom_level=generation.short_question.bloom_level,
+            course_outcome=f"CO{unit_number}",
+            position=position,
+            answer=AnswerDraft(
+                key_points=generation.short_question.answer_points,
+                rubric=generation.short_question.marking_rubric,
+            ),
+        )
+    )
+    position += 1
+    pairs = (generation.essay_pairs or [generation.essay_pair])[:1]
+    for pair in pairs:
+        if pair is None:
+            continue
+        number = (
+            21 + unit_index
+            if legacy
+            else 4 * len(selected_units) + unit_index + 1
+        )
+        for variant, part in (("a", pair.part_a), ("b", pair.part_b)):
+            questions.append(
+                DraftQuestion(
+                    question_number=number,
+                    part="C",
+                    unit_number=unit_number,
+                    kind="essay",
+                    variant=variant,
+                    marks=10,
+                    text=part.question,
+                    bloom_level=part.bloom_level,
+                    course_outcome=f"CO{unit_number}",
+                    position=position,
+                    answer=AnswerDraft(
+                        key_points=part.answer_outline,
+                        rubric=part.marking_rubric,
+                    ),
+                )
+            )
+            position += 1
+    return questions
 
-    for unit in range(1, 6):
+
+def _event_questions(items: list[DraftQuestion]) -> list[dict[str, Any]]:
+    return [
+        {
+            "question_number": item.question_number,
+            "part": item.part,
+            "unit_number": item.unit_number,
+            "kind": item.kind,
+            "variant": item.variant,
+            "marks": item.marks,
+            "text": item.text,
+            "options": item.options,
+            "bloom_level": item.bloom_level,
+            "course_outcome": item.course_outcome,
+            "answer": item.answer.model_dump(),
+        }
+        for item in items
+    ]
+
+
+def assemble_paper(
+    generations: dict[int, UnitGeneration],
+    selected_units: list[int] | None = None,
+) -> ExamPaperDraft:
+    questions: list[DraftQuestion] = []
+    position = 1
+    units = sorted(selected_units or range(1, 6))
+    modern = selected_units is not None
+    question_number = 1
+
+    for unit in units:
         generation = generations.get(unit)
         if generation is None:
             raise GenerationStateError(f"Missing generated content for Unit {unit}")
+        unit_index = units.index(unit)
 
         for index, mcq in enumerate(generation.mcqs):
-            number = (unit - 1) * 3 + index + 1
+            number = (
+                unit_index * 3 + index + 1
+                if modern
+                else (unit - 1) * 3 + index + 1
+            )
             questions.append(
                 DraftQuestion(
                     question_number=number,
@@ -152,8 +292,10 @@ def assemble_paper(generations: dict[int, UnitGeneration]) -> ExamPaperDraft:
                 )
             )
             position += 1
+            if modern:
+                question_number += 1
 
-        short_number = 15 + unit
+        short_number = (3 * len(units) + units.index(unit) + 1) if modern else 15 + unit
         questions.append(
             DraftQuestion(
                 question_number=short_number,
@@ -173,33 +315,40 @@ def assemble_paper(generations: dict[int, UnitGeneration]) -> ExamPaperDraft:
             )
         )
         position += 1
+        if modern:
+            question_number = 3 * len(units) + units.index(unit) + 2
 
-        essay_number = 20 + unit
-        for variant, part in (
-            ("a", generation.essay_pair.part_a),
-            ("b", generation.essay_pair.part_b),
-        ):
-            questions.append(
-                DraftQuestion(
-                    question_number=essay_number,
-                    part="C",
-                    unit_number=unit,
-                    kind="essay",
-                    variant=variant,
-                    marks=10,
-                    text=part.question,
-                    bloom_level=part.bloom_level,
-                    course_outcome=f"CO{unit}",
-                    position=position,
-                    answer=AnswerDraft(
-                        key_points=part.answer_outline,
-                        rubric=part.marking_rubric,
-                    ),
-                )
+        pairs = generation.essay_pairs or [generation.essay_pair]
+        for pair in pairs[:1]:
+            if pair is None:
+                continue
+            essay_number = (
+                4 * len(units) + units.index(unit) + 1
+                if modern
+                else 20 + unit
             )
-            position += 1
+            for variant, part in (("a", pair.part_a), ("b", pair.part_b)):
+                questions.append(
+                    DraftQuestion(
+                        question_number=essay_number,
+                        part="C",
+                        unit_number=unit,
+                        kind="essay",
+                        variant=variant,
+                        marks=10,
+                        text=part.question,
+                        bloom_level=part.bloom_level,
+                        course_outcome=f"CO{unit}",
+                        position=position,
+                        answer=AnswerDraft(
+                            key_points=part.answer_outline,
+                            rubric=part.marking_rubric,
+                        ),
+                    )
+                )
+                position += 1
 
-    return ExamPaperDraft(questions=questions)
+    return ExamPaperDraft(questions=questions, selected_units=units if modern else None)
 
 
 async def _save_questions(
@@ -207,8 +356,13 @@ async def _save_questions(
 ) -> None:
     await session.execute(delete(Question).where(Question.paper_id == paper.id))
     await session.flush()
+    await _save_question_items(session, paper, draft.questions)
 
-    for item in sorted(draft.questions, key=lambda q: (q.question_number, q.variant)):
+
+async def _save_question_items(
+    session: AsyncSession, paper: QuestionPaper, items: list[DraftQuestion]
+) -> None:
+    for item in sorted(items, key=lambda q: (q.question_number, q.variant)):
         question = Question(
             paper_id=paper.id,
             question_number=item.question_number,
@@ -246,6 +400,7 @@ def _pdf_context(paper: QuestionPaper) -> ExamContext:
         max_marks=paper.max_marks,
         difficulty=paper.difficulty,
         logo_data=paper.logo_data,
+        selected_units=paper.selected_units or [],
     )
 
 
@@ -276,23 +431,80 @@ def _pdf_questions(draft: ExamPaperDraft) -> list[ExamQuestionData]:
     return result
 
 
-async def _generate_pdf_files(
-    paper: QuestionPaper, questions: list[ExamQuestionData]
-) -> tuple[Path, Path]:
-    ctx = _pdf_context(paper)
-    q_path = settings.generated_dir / safe_pdf_filename(
-        paper.subject_name, "QuestionPaper", paper.id
-    )
-    a_path = settings.generated_dir / safe_pdf_filename(
-        paper.subject_name, "AnswerKey", paper.id
-    )
-    await asyncio.to_thread(generate_question_paper_pdf, ctx, questions, q_path)
-    await asyncio.to_thread(generate_answer_key_pdf, ctx, questions, a_path)
-    return q_path, a_path
+EXPECTED_UNIT_ROWS = 6  # 3 MCQs + 1 short answer + 1 pair × 2 variants
 
 
-async def run_paper_generation(paper_id: UUID) -> None:
-    """Background generation task. Owns its own database session."""
+def _unit_rows_complete(questions: list[Question], *, legacy: bool = False) -> bool:
+    # Both the legacy five-unit layout and selected-unit papers now use one
+    # either/or pair per unit, so the expected shape is identical.
+    expected_rows = EXPECTED_UNIT_ROWS
+    if len(questions) != expected_rows:
+        return False
+    mcqs = [item for item in questions if item.kind == "mcq"]
+    shorts = [item for item in questions if item.kind == "short"]
+    essays = [item for item in questions if item.kind == "essay"]
+    expected_essay_rows = 2
+    expected_essay_numbers = 1
+    return (
+        len(mcqs) == 3
+        and len(shorts) == 1
+        and len(essays) == expected_essay_rows
+        and len({item.question_number for item in essays}) == expected_essay_numbers
+    )
+
+
+async def _load_questions_with_answers(
+    session: AsyncSession, paper_id: UUID
+) -> list[Question]:
+    statement = (
+        select(Question)
+        .where(Question.paper_id == paper_id)
+        .options(selectinload(Question.answer))
+        .order_by(Question.question_number, Question.variant)
+    )
+    return list((await session.execute(statement)).scalars())
+
+
+def _draft_from_models(
+    questions: list[Question], selected_units: list[int] | None
+) -> ExamPaperDraft:
+    return ExamPaperDraft(
+        questions=[
+            DraftQuestion(
+                question_number=item.question_number,
+                part=item.part,
+                unit_number=item.unit_number,
+                kind=item.kind,
+                variant=item.variant,
+                marks=item.marks,
+                text=item.text,
+                options=item.options,
+                bloom_level=item.bloom_level,
+                course_outcome=item.course_outcome,
+                position=item.position,
+                answer=AnswerDraft(
+                    correct_option=item.answer.correct_option if item.answer else None,
+                    explanation=item.answer.explanation if item.answer else None,
+                    key_points=item.answer.key_points if item.answer else [],
+                    rubric=item.answer.rubric if item.answer else [],
+                    answer_text=item.answer.answer_text if item.answer else None,
+                ),
+            )
+            for item in questions
+        ],
+        selected_units=selected_units,
+    )
+
+
+async def run_paper_generation(
+    paper_id: UUID, force_units: set[int] | None = None
+) -> None:
+    """Background generation task. Owns its own database session.
+
+    Units that already have a complete set of persisted questions are skipped,
+    so a retry only regenerates failed or pending units. ``force_units`` forces
+    specific units to be regenerated.
+    """
     try:
         async with AsyncSessionLocal() as session:
             statement = (
@@ -314,21 +526,51 @@ async def run_paper_generation(paper_id: UUID) -> None:
                 _set_progress(paper, stage="failed", percent=0, message=paper.error_message)
                 await session.commit()
                 return
+            selected_units = sorted(paper.selected_units or [unit.unit_number for unit in units])
+            selected_unit_rows = [unit for unit in units if unit.unit_number in selected_units]
+            # Legacy papers (created before topic-wise selection) store an empty
+            # selection and keep the original 90-mark, one-pair-per-unit layout.
+            legacy_layout = not paper.selected_units
+            force_units = set(force_units or set())
+
+            # Resume support: keep already-complete units from a previous run and
+            # only regenerate units that are missing questions or explicitly forced.
+            existing_questions = await _load_questions_with_answers(session, paper.id)
+            questions_by_unit: dict[int, list[Question]] = {}
+            for question in existing_questions:
+                questions_by_unit.setdefault(question.unit_number, []).append(question)
+            completed_units = {
+                unit_number
+                for unit_number in selected_units
+                if unit_number not in force_units
+                and _unit_rows_complete(
+                    questions_by_unit.get(unit_number, []), legacy=legacy_layout
+                )
+            }
 
             paper.status = "processing"
-            paper.started_at = _now()
+            paper.started_at = paper.started_at or _now()
             paper.error_message = None
+            paper.completed_at = None
             paper.model_name = (
                 "mock-generator"
                 if settings.ai_mode == "mock"
                 else settings.openrouter_model
             )
+            initial = initial_progress(selected_unit_rows)
+            for row in initial["units"]:
+                if row["unit"] in completed_units:
+                    row["status"] = "done"
             _set_progress(
                 paper,
                 stage="generating",
                 percent=3,
-                message="Generating questions unit by unit",
-                units=initial_progress(units)["units"],
+                message=(
+                    "Resuming generation for failed or pending units"
+                    if completed_units
+                    else "Generating questions unit by unit"
+                ),
+                units=initial["units"],
             )
             await session.commit()
 
@@ -336,8 +578,8 @@ async def run_paper_generation(paper_id: UUID) -> None:
             if generator.mode == "openrouter" and not generator.is_configured:
                 paper.status = "failed"
                 paper.error_message = (
-                    "OPENROUTER_API_KEY is not configured. Add a free OpenRouter key "
-                    "to backend/.env and retry generation."
+                    "No AI provider is configured. Add OPENROUTER_API_KEY (primary) "
+                    "or GROQ_API_KEY (fallback) to backend/.env and retry generation."
                 )
                 _set_progress(
                     paper,
@@ -358,93 +600,168 @@ async def run_paper_generation(paper_id: UUID) -> None:
                 "duration": paper.duration,
                 "max_marks": paper.max_marks,
                 "difficulty": paper.difficulty,
+                "selected_units": selected_units,
             }
-            generations: dict[int, UnitGeneration] = {}
+            failed_units: dict[int, str] = {}
+            completed_count = len(completed_units)
+            total_units = max(len(selected_units), 1)
 
-            for index, unit in enumerate(units, start=1):
+            for unit in selected_unit_rows:
+                if unit.unit_number in completed_units:
+                    continue
+                selected_topics = (paper.selected_topics or {}).get(str(unit.unit_number), [])
                 _set_unit_status(paper, unit.unit_number, "generating")
                 _set_progress(
                     paper,
                     stage="generating",
-                    percent=3 + (index - 1) * 15,
+                    percent=3 + int((completed_count / total_units) * 80),
                     message=f"Generating Unit {unit.unit_number}: {unit.title or ''}".strip(),
                 )
                 await session.commit()
+                await publish(
+                    paper.id,
+                    "unit_started",
+                    {
+                        "unit_number": unit.unit_number,
+                        "selected_topic_count": len(selected_topics),
+                        "message": f"Generating Unit {unit.unit_number}",
+                    },
+                )
                 try:
                     generation = await generator.generate_unit(
                         unit_number=unit.unit_number,
                         unit_title=unit.title or f"Unit {unit.unit_number}",
                         content=unit.content,
                         exam_metadata=metadata,
+                        selected_topics=selected_topics,
                     )
-                    generations[unit.unit_number] = generation
+                    unit_items = _unit_draft_questions(
+                        generation,
+                        unit.unit_number,
+                        selected_units,
+                        legacy=legacy_layout,
+                    )
+                    # Replace any partial rows from an earlier failed attempt only
+                    # after the new generation has succeeded.
+                    await session.execute(
+                        delete(Question).where(
+                            Question.paper_id == paper.id,
+                            Question.unit_number == unit.unit_number,
+                        )
+                    )
+                    await session.flush()
+                    await _save_question_items(session, paper, unit_items)
+                    completed_count += 1
                     _set_unit_status(paper, unit.unit_number, "done")
                     _set_progress(
                         paper,
                         stage="generating",
-                        percent=3 + index * 15,
+                        percent=3 + int((completed_count / total_units) * 80),
                         message=f"Unit {unit.unit_number} complete",
                     )
                     await session.commit()
+                    await publish(
+                        paper.id,
+                        "unit_completed",
+                        {
+                            "unit_number": unit.unit_number,
+                            "questions": _event_questions(unit_items),
+                            "message": f"Unit {unit.unit_number} complete",
+                        },
+                    )
                 except AIConfigurationError as exc:
-                    _set_unit_status(paper, unit.unit_number, "failed", error=str(exc))
-                    paper.status = "failed"
-                    paper.error_message = str(exc)
-                    paper.completed_at = _now()
-                    _set_progress(paper, stage="failed", message=str(exc))
+                    _set_unit_status(
+                        paper, unit.unit_number, "failed", error=str(exc)[:500]
+                    )
+                    failed_units[unit.unit_number] = str(exc)
                     await session.commit()
-                    return
+                    # A bad key affects every provider, so stop immediately.
+                    break
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("Unit %s generation failed", unit.unit_number)
                     message = f"Unit {unit.unit_number} generation failed: {exc}"
-                    _set_unit_status(paper, unit.unit_number, "failed", error=str(exc)[:500])
-                    paper.status = "failed"
-                    paper.error_message = message[:2000]
-                    paper.completed_at = _now()
-                    _set_progress(paper, stage="failed", message=message)
+                    _set_unit_status(
+                        paper, unit.unit_number, "failed", error=str(exc)[:500]
+                    )
+                    failed_units[unit.unit_number] = message
                     await session.commit()
-                    return
+                    # Keep generating the remaining units so the teacher can see
+                    # exactly which units succeeded and retry only the failures.
+                    continue
+
+            if failed_units:
+                summary = " | ".join(
+                    f"Unit {unit}: {error}"
+                    for unit, error in sorted(failed_units.items())
+                )
+                paper.status = "failed"
+                paper.error_message = summary[:2000]
+                paper.completed_at = _now()
+                _set_progress(
+                    paper,
+                    stage="failed",
+                    message=(
+                        f"{len(failed_units)} unit(s) failed. Retry only the failed "
+                        "units from the progress panel."
+                    ),
+                )
+                await session.commit()
+                await publish(
+                    paper.id,
+                    "paper_failed",
+                    {
+                        "paper_id": str(paper.id),
+                        "message": paper.error_message,
+                        "failed_units": sorted(failed_units),
+                    },
+                )
+                return
 
             _set_progress(
                 paper,
                 stage="assembling",
                 percent=85,
-                message="Validating Q1-Q25 pattern and assembly",
+                message="Validating selected-unit pattern and assembly",
             )
             await session.commit()
 
+            all_questions = await _load_questions_with_answers(session, paper.id)
             try:
-                draft = assemble_paper(generations)
+                draft = _draft_from_models(
+                    all_questions, None if legacy_layout else selected_units
+                )
             except Exception as exc:  # noqa: BLE001
                 paper.status = "failed"
                 paper.error_message = f"Generated content failed pattern validation: {exc}"
                 paper.completed_at = _now()
                 _set_progress(paper, stage="failed", message=paper.error_message)
                 await session.commit()
+                await publish(
+                    paper.id,
+                    "paper_failed",
+                    {"paper_id": str(paper.id), "message": paper.error_message},
+                )
                 return
 
-            await _save_questions(session, paper, draft)
             _set_progress(
                 paper,
                 stage="rendering",
                 percent=93,
-                message="Building question paper and answer key PDFs",
+                message="Building question paper PDF, Word document and answer key",
             )
             await session.commit()
 
             try:
-                q_path, a_path = await _generate_pdf_files(paper, _pdf_questions(draft))
+                await ensure_documents(session, paper, questions=all_questions)
             except Exception as exc:  # noqa: BLE001
-                logger.exception("PDF rendering failed for paper %s", paper_id)
+                logger.exception("Document rendering failed for paper %s", paper_id)
                 paper.status = "failed"
-                paper.error_message = f"PDF rendering failed: {exc}"
+                paper.error_message = f"Document rendering failed: {exc}"
                 paper.completed_at = _now()
                 _set_progress(paper, stage="failed", message=paper.error_message)
                 await session.commit()
                 return
 
-            paper.question_paper_pdf_path = str(q_path)
-            paper.answer_key_pdf_path = str(a_path)
             paper.status = "ready"
             paper.error_message = None
             paper.completed_at = _now()
@@ -456,6 +773,11 @@ async def run_paper_generation(paper_id: UUID) -> None:
             )
             await session.commit()
             logger.info("Paper %s generated successfully", paper_id)
+            await publish(
+                paper.id,
+                "paper_completed",
+                {"paper_id": str(paper.id), "max_marks": paper.max_marks},
+            )
     except Exception:  # noqa: BLE001
         logger.exception("Unhandled paper generation failure for %s", paper_id)
         try:
@@ -471,6 +793,11 @@ async def run_paper_generation(paper_id: UUID) -> None:
                         message=paper.error_message,
                     )
                     await session.commit()
+                    await publish(
+                        paper_id,
+                        "paper_failed",
+                        {"paper_id": str(paper_id), "message": paper.error_message},
+                    )
         except Exception:  # noqa: BLE001
             logger.exception("Could not persist failure state for paper %s", paper_id)
 
@@ -497,28 +824,90 @@ async def recover_interrupted_papers() -> None:
             await session.commit()
 
 
+async def ensure_documents(
+    session: AsyncSession,
+    paper: QuestionPaper,
+    *,
+    force: bool = False,
+    questions: list[Question] | None = None,
+) -> dict[str, DocumentRow]:
+    """Generate every missing export file and register it in PostgreSQL.
+
+    Files are written to a new unique name and only then inserted as the
+    current version, so an existing valid document is never overwritten.
+    """
+    if questions is None:
+        questions = await _load_questions_with_answers(session, paper.id)
+    if not questions:
+        raise GenerationStateError("No saved questions were found for this paper.")
+
+    pdf_questions = [_pdf_question_from_model(question) for question in questions]
+    ctx = _pdf_context(paper)
+    existing = await current_documents(session, paper.id)
+    result: dict[str, DocumentRow] = dict(existing)
+
+    for document_type in (QUESTION_PDF, QUESTION_DOCX, ANSWER_KEY_PDF):
+        current = existing.get(document_type)
+        if not force and resolved_if_present(current) is not None:
+            continue
+
+        version = await next_version(session, paper.id, document_type)
+        path = new_generated_path(
+            document_type, paper.subject_name, paper.id, version
+        )
+        try:
+            if document_type == QUESTION_PDF:
+                await asyncio.to_thread(
+                    generate_question_paper_pdf, ctx, pdf_questions, path
+                )
+            elif document_type == ANSWER_KEY_PDF:
+                await asyncio.to_thread(
+                    generate_answer_key_pdf, ctx, pdf_questions, path
+                )
+            else:
+                await asyncio.to_thread(
+                    build_question_paper_docx, paper, questions, path
+                )
+            stored = stat_file(path, document_type)
+            result[document_type] = await register_paper_document(
+                session,
+                paper,
+                document_type=document_type,
+                stored=stored,
+                version=version,
+            )
+        except Exception as exc:  # noqa: BLE001
+            remove_file(path)
+            logger.exception(
+                "Could not build %s for paper %s", document_type, paper.id
+            )
+            if resolved_if_present(current) is None:
+                raise GenerationStateError(
+                    f"Could not generate {document_type}: {exc}"
+                ) from exc
+
+    question_pdf = result.get(QUESTION_PDF)
+    answer_pdf = result.get(ANSWER_KEY_PDF)
+    # Legacy mirrors keep relative paths only; the registry is authoritative.
+    if question_pdf is not None:
+        paper.question_paper_pdf_path = question_pdf.relative_file_path
+    if answer_pdf is not None:
+        paper.answer_key_pdf_path = answer_pdf.relative_file_path
+    paper.updated_at = _now()
+    await session.commit()
+    return result
+
+
 async def ensure_pdfs(session: AsyncSession, paper: QuestionPaper) -> tuple[Path, Path]:
     if paper.status != "ready":
         raise GenerationStateError("PDFs are available only after generation completes.")
-    q_path = Path(paper.question_paper_pdf_path) if paper.question_paper_pdf_path else None
-    a_path = Path(paper.answer_key_pdf_path) if paper.answer_key_pdf_path else None
-    if q_path and a_path and q_path.exists() and a_path.exists():
-        return q_path, a_path
-
-    statement = (
-        select(Question)
-        .where(Question.paper_id == paper.id)
-        .options(selectinload(Question.answer))
-        .order_by(Question.question_number, Question.variant)
-    )
-    questions = list((await session.execute(statement)).scalars())
-    if not questions:
-        raise GenerationStateError("No saved questions were found for this paper.")
-    data = [_pdf_question_from_model(question) for question in questions]
-    q_path, a_path = await _generate_pdf_files(paper, data)
-    paper.question_paper_pdf_path = str(q_path)
-    paper.answer_key_pdf_path = str(a_path)
-    await session.commit()
+    documents = await ensure_documents(session, paper)
+    q_row = documents.get(QUESTION_PDF)
+    a_row = documents.get(ANSWER_KEY_PDF)
+    q_path = resolve_document_path(q_row.relative_file_path) if q_row else None
+    a_path = resolve_document_path(a_row.relative_file_path) if a_row else None
+    if q_path is None or a_path is None:
+        raise GenerationStateError("Generated PDF files are missing.")
     return q_path, a_path
 
 
@@ -604,6 +993,8 @@ def paper_detail(paper: QuestionPaper, questions: list[Question]):
         questions=[question_out(question) for question in questions],
         created_at=paper.created_at,
         completed_at=paper.completed_at,
+        selected_units=paper.selected_units or [],
+        selected_topics=paper.selected_topics or {},
     )
 
 
@@ -620,6 +1011,8 @@ def answer_key_response(paper: QuestionPaper, questions: list[Question]) -> Answ
         exam_title=paper.exam_title,
         max_marks=paper.max_marks,
         logo_data=paper.logo_data,
+        selected_units=paper.selected_units or [],
+        selected_topics=paper.selected_topics or {},
         entries=entries,
     )
 
@@ -638,16 +1031,17 @@ async def regenerate_question(
     if paper.status != "ready":
         raise GenerationStateError("Questions can only be regenerated after the paper is ready.")
 
-    if not 1 <= question_number <= 25:
-        raise ValueError("Question number must be between 1 and 25")
+    unit_count = len(paper.selected_units or [1, 2, 3, 4, 5])
+    if not 1 <= question_number <= 5 * unit_count:
+        raise ValueError(f"Question number must be between 1 and {5 * unit_count}")
 
     slot_variant = ""
-    if question_number >= 21:
+    if question_number > 4 * unit_count:
         slot_variant = (variant or "").strip().lower()
         if slot_variant not in ("a", "b"):
             raise ValueError("Essay questions require variant 'a' or 'b'")
     elif variant:
-        raise ValueError("Only Q21-Q25 accept an essay variant")
+        raise ValueError("Only Part C questions accept an essay variant")
 
     q_statement = (
         select(Question)
@@ -691,6 +1085,7 @@ async def regenerate_question(
             content=unit.content,
             previous_questions=list(siblings),
             difficulty=paper.difficulty,
+            selected_topics=(paper.selected_topics or {}).get(str(question.unit_number), []),
         )
         question.text = replacement.question
         question.options = replacement.options
@@ -707,6 +1102,7 @@ async def regenerate_question(
             content=unit.content,
             previous_question=question.text,
             difficulty=paper.difficulty,
+            selected_topics=(paper.selected_topics or {}).get(str(question.unit_number), []),
         )
         question.text = replacement.question
         question.options = None
@@ -724,6 +1120,7 @@ async def regenerate_question(
             variant=slot_variant,
             previous_question=question.text,
             difficulty=paper.difficulty,
+            selected_topics=(paper.selected_topics or {}).get(str(question.unit_number), []),
         )
         question.text = replacement.question
         question.options = None
@@ -734,10 +1131,16 @@ async def regenerate_question(
         question.answer.key_points = replacement.answer_outline
         question.answer.rubric = replacement.marking_rubric
 
-    paper.question_paper_pdf_path = None
-    paper.answer_key_pdf_path = None
     paper.updated_at = _now()
     await session.commit()
+    # Rebuild the exports into new versioned files. A failure here must not
+    # invalidate the successful edit; the previous valid documents remain.
+    try:
+        await ensure_documents(session, paper, force=True)
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Could not refresh export documents for paper %s after edit", paper.id
+        )
     await session.refresh(question)
     # The answer relationship may be expired after commit; load it explicitly.
     await session.refresh(question, attribute_names=["answer"])
@@ -758,16 +1161,17 @@ async def update_question(
         raise LookupError("Question paper not found")
     if paper.status != "ready":
         raise GenerationStateError("Questions can only be edited after the paper is ready.")
-    if not 1 <= question_number <= 25:
-        raise ValueError("Question number must be between 1 and 25")
+    unit_count = len(paper.selected_units or [1, 2, 3, 4, 5])
+    if not 1 <= question_number <= 5 * unit_count:
+        raise ValueError(f"Question number must be between 1 and {5 * unit_count}")
 
     slot_variant = ""
-    if question_number >= 21:
+    if question_number > 4 * unit_count:
         slot_variant = (variant or "").strip().lower()
         if slot_variant not in ("a", "b"):
             raise ValueError("Essay questions require variant 'a' or 'b'")
     elif variant:
-        raise ValueError("Only Q21-Q25 accept an essay variant")
+        raise ValueError("Only Part C questions accept an essay variant")
 
     q_statement = (
         select(Question)
@@ -852,10 +1256,16 @@ async def update_question(
             answer_text = (payload.answer.answer_text or "").strip()
             answer.answer_text = answer_text or None
 
-    paper.question_paper_pdf_path = None
-    paper.answer_key_pdf_path = None
     paper.updated_at = _now()
     await session.commit()
+    # Rebuild the exports into new versioned files. A failure here must not
+    # invalidate the successful edit; the previous valid documents remain.
+    try:
+        await ensure_documents(session, paper, force=True)
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "Could not refresh export documents for paper %s after edit", paper.id
+        )
     await session.refresh(question)
     await session.refresh(question, attribute_names=["answer"])
     return question

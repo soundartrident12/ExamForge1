@@ -191,3 +191,23 @@ export function answerKeyDownloadUrl(paperId: string): string {
 export function questionPaperDocxDownloadUrl(paperId: string): string {
   return `${API_URL}/api/export/${paperId}/questions.docx`;
 }
+
+export function paperStreamUrl(paperId: string): string {
+  return `${API_URL}/api/papers/${paperId}/stream`;
+}
+
+export async function updateAnswerKey(
+  paperId: string,
+  questionNumber: number,
+  update: QuestionUpdate,
+): Promise<RegenerateResponse> {
+  return apiFetch<RegenerateResponse>(
+    `/api/papers/${paperId}/answer-key/${questionNumber}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+    },
+    60_000,
+  );
+}

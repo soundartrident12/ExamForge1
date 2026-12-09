@@ -34,7 +34,7 @@ def sample_pdf_path() -> Path:
     return create_sample_syllabus(TEST_ARTIFACTS / "sample_syllabus.pdf")
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture()
 def client(sample_pdf_path: Path):
     from fastapi.testclient import TestClient
 

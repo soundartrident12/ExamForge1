@@ -55,6 +55,49 @@ async def test_mock_units_assemble_into_strict_90_mark_paper() -> None:
     assert any(q.bloom_level == "K4" for q in draft.questions)
 
 
+def _paper_total(draft: ExamPaperDraft) -> int:
+    return sum(
+        next(q.marks for q in draft.questions if q.question_number == number)
+        for number in sorted({q.question_number for q in draft.questions})
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_pair_per_unit_totals_18_and_five_units_total_90() -> None:
+    generator = _mock_generator()
+    generations = {}
+    for unit in range(1, 6):
+        generations[unit] = await generator.generate_unit(
+            unit,
+            f"Unit {unit} Topic",
+            f"Unit {unit} content. " * 100,
+            {"subject": "Test Subject", "difficulty": "Balanced"},
+        )
+
+    single = assemble_paper({1: generations[1]}, [1])
+    assert len(single.questions) == 6
+    assert sorted(
+        {q.question_number for q in single.questions if q.part == "C"}
+    ) == [5]
+    assert len([q for q in single.questions if q.question_number == 5]) == 2
+    assert all(
+        q.marks == 10 for q in single.questions if q.question_number == 5
+    )
+    assert _paper_total(single) == 18
+    for question in single.questions:
+        if question.part == "C":
+            assert question.variant in ("a", "b")
+            assert len(question.answer.key_points) >= 3
+            assert question.answer.rubric
+
+    five = assemble_paper(generations, [1, 2, 3, 4, 5])
+    assert len(five.questions) == 30
+    assert sorted(
+        (q.question_number, q.variant) for q in five.questions if q.part == "C"
+    ) == [(number, variant) for number in range(21, 26) for variant in ("a", "b")]
+    assert _paper_total(five) == 90
+
+
 def test_duplicate_or_missing_slots_are_rejected() -> None:
     questions = []
     for number in range(1, 16):

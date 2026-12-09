@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -33,7 +34,14 @@ class Document(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
-    stored_path: Mapped[str] = mapped_column(Text, nullable=False)
+    # Files live on disk; the database stores only a storage-root-relative path.
+    # ``stored_path`` is kept as a legacy mirror and is always relative too.
+    stored_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    relative_file_path: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+    stored_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mime_type: Mapped[str] = mapped_column(
+        String(100), default="application/pdf", nullable=False
+    )
     sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
     page_count: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -85,6 +93,7 @@ class DocumentUnit(Base):
     page_start: Mapped[int] = mapped_column(Integer, nullable=False)
     page_end: Mapped[int] = mapped_column(Integer, nullable=False)
     char_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    topics: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
@@ -111,6 +120,8 @@ class QuestionPaper(Base):
     institution_name: Mapped[str] = mapped_column(String(255), nullable=False)
     exam_title: Mapped[str] = mapped_column(String(255), nullable=False)
     logo_data: Mapped[str | None] = mapped_column(Text, nullable=True)
+    selected_units: Mapped[list[int]] = mapped_column(JSONB, default=list)
+    selected_topics: Mapped[dict[str, list[str]]] = mapped_column(JSONB, default=dict)
 
     status: Mapped[str] = mapped_column(
         String(20), default="queued", nullable=False, index=True
@@ -137,6 +148,57 @@ class QuestionPaper(Base):
         cascade="all, delete-orphan",
         order_by=lambda: [Question.question_number, Question.variant],
     )
+    documents: Mapped[list[PaperDocument]] = relationship(
+        back_populates="paper",
+        cascade="all, delete-orphan",
+        order_by=lambda: [PaperDocument.document_type, PaperDocument.version],
+    )
+
+
+class PaperDocument(Base):
+    """A generated export file (PDF/DOCX) stored on the file system.
+
+    Only metadata and a storage-root-relative path are persisted. Every
+    regeneration inserts a new row with an incremented ``version`` so older
+    files are never overwritten before a replacement exists.
+    """
+
+    __tablename__ = "paper_documents"
+    __table_args__ = (
+        UniqueConstraint(
+            "paper_id",
+            "document_type",
+            "version",
+            name="uq_paper_document_version",
+        ),
+        Index("ix_paper_documents_lookup", "paper_id", "document_type"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    paper_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("question_papers.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    document_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    stored_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    relative_file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    is_current: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, index=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    paper: Mapped[QuestionPaper] = relationship(back_populates="documents")
 
 
 class Question(Base):

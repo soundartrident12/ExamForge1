@@ -169,20 +169,24 @@ def build_question_paper_docx(
     _metadata_table(document, paper)
     document.add_paragraph()
 
+    unit_count = len(paper.selected_units or []) or 5
+    essay_numbers = sorted(
+        {item.question_number for item in questions if item.part == "C"}
+    )
     instructions = document.add_paragraph()
     instructions.paragraph_format.space_after = Pt(6)
     instructions.add_run("Instructions: ").bold = True
     instructions.add_run(
-        "1. Answer all parts. 2. Part A has 15 MCQs carrying 1 mark each. "
-        "3. Part B has 5 short-answer questions carrying 5 marks each. "
-        "4. Part C has 5 either/or essay questions carrying 10 marks each; "
+        f"1. Answer all parts. 2. Part A has {3 * unit_count} MCQs carrying 1 mark each. "
+        f"3. Part B has {unit_count} short-answer questions carrying 5 marks each. "
+        f"4. Part C has {len(essay_numbers)} either/or essay questions carrying 10 marks each; "
         "choose one from each pair. 5. Write answers clearly and legibly."
     )
 
     by_number = {item.question_number: item for item in questions if item.variant == ""}
 
-    _part_heading(document, _PART_A_TITLE, "(15 × 1 = 15 Marks)")
-    for number in range(1, 16):
+    _part_heading(document, _PART_A_TITLE, f"({3 * unit_count} × 1 = {3 * unit_count} Marks)")
+    for number in range(1, 3 * unit_count + 1):
         question = by_number.get(number)
         if question is None:
             continue
@@ -190,22 +194,22 @@ def build_question_paper_docx(
         if question.options:
             _option_table(document, question.options)
 
-    _part_heading(document, _PART_B_TITLE, "(5 × 5 = 25 Marks)")
+    _part_heading(document, _PART_B_TITLE, f"({unit_count} × 5 = {unit_count * 5} Marks)")
     note = document.add_paragraph()
     note.paragraph_format.space_after = Pt(3)
     note_run = note.add_run("Answer the following questions in brief.")
     note_run.italic = True
-    for number in range(16, 21):
+    for number in range(3 * unit_count + 1, 4 * unit_count + 1):
         question = by_number.get(number)
         if question:
             _question_paragraph(document, question, f"Q{number}.")
 
-    _part_heading(document, _PART_C_TITLE, "(5 × 10 = 50 Marks)")
+    _part_heading(document, _PART_C_TITLE, f"({len(essay_numbers)} × 10 = {len(essay_numbers) * 10} Marks)")
     note = document.add_paragraph()
     note.paragraph_format.space_after = Pt(3)
     note_run = note.add_run("Answer either (a) or (b) from each pair.")
     note_run.italic = True
-    for number in range(21, 26):
+    for number in essay_numbers:
         pair = _ordered_questions(
             [item for item in questions if item.question_number == number]
         )

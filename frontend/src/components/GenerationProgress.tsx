@@ -22,6 +22,9 @@ const statusConfig: Record<
 export function GenerationProgress({ paper }: { paper: PaperDetail }) {
   const progress = paper.progress;
   const isFailed = paper.status === "failed";
+  const totalUnits = progress.units.length;
+  const doneUnits = progress.units.filter((unit) => unit.status === "done").length;
+  const failedUnits = progress.units.filter((unit) => unit.status === "failed").length;
 
   return (
     <div className="paper-sheet mx-auto w-full max-w-3xl rounded-2xl p-6 sm:p-8">
@@ -61,13 +64,30 @@ export function GenerationProgress({ paper }: { paper: PaperDetail }) {
           className={`h-full rounded-full transition-all duration-700 ${
             isFailed ? "bg-rose-500" : "bg-ember"
           }`}
-          style={{ width: `${Math.max(progress.percent, isFailed ? 100 : 3)}%` }}
+          style={{ width: `${Math.max(progress.percent, 3)}%` }}
         />
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-stone-500">
+        <span>
+          <strong className="font-semibold text-stone-800">{doneUnits}</strong>
+          {totalUnits ? ` of ${totalUnits}` : ""} unit{totalUnits === 1 ? "" : "s"} complete
+        </span>
+        {failedUnits > 0 ? (
+          <span className="font-medium text-rose-600">
+            {failedUnits} unit{failedUnits === 1 ? "" : "s"} failed
+          </span>
+        ) : null}
       </div>
 
       {isFailed && paper.error_message ? (
         <div className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm leading-6 text-rose-900">
           {paper.error_message}
+          {failedUnits > 0 ? (
+            <span className="mt-1 block text-xs text-rose-700">
+              Retrying keeps completed units and only regenerates the failed ones.
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -97,6 +117,11 @@ export function GenerationProgress({ paper }: { paper: PaperDetail }) {
                 <p className="text-[11px] text-stone-500">
                   3 MCQs · 1 short answer · 1 either/or pair
                 </p>
+                {unit.status === "failed" && unit.error ? (
+                  <p className="mt-1 text-[11px] leading-4 text-rose-700" title={unit.error}>
+                    {unit.error}
+                  </p>
+                ) : null}
               </div>
               <span className={`flex items-center gap-1.5 text-xs font-medium ${config.className}`}>
                 <Icon

@@ -13,7 +13,7 @@ import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 import { createPaper, getHealth, uploadSyllabus } from "@/lib/api";
-import type { Difficulty, HealthResponse } from "@/lib/types";
+import type { Difficulty, DocumentResponse, HealthResponse } from "@/lib/types";
 import { useToast } from "@/components/ToastProvider";
 
 type BusyStage = "idle" | "uploading" | "starting";
@@ -54,6 +54,9 @@ export function UploadDashboard() {
   const [file, setFile] = useState<File | null>(null);
   const [logo, setLogo] = useState<File | null>(null);
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
+  const [uploadedDocument, setUploadedDocument] = useState<DocumentResponse | null>(null);
+  const [selectedTopics, setSelectedTopics] = useState<Record<string, string[]>>({});
+  const [expandedUnits, setExpandedUnits] = useState<Record<number, boolean>>({});
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState<BusyStage>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -99,6 +102,8 @@ export function UploadDashboard() {
       return;
     }
     setFile(candidate);
+    setUploadedDocument(null);
+    setSelectedTopics({});
   }
 
   function acceptLogo(candidate: File | null) {
@@ -127,9 +132,10 @@ export function UploadDashboard() {
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (busy !== "idle") return;
     setError(null);
 
-    if (!file) {
+    if (!file && !uploadedDocument) {
       setError("Upload the syllabus PDF to continue.");
       return;
     }
@@ -140,17 +146,18 @@ export function UploadDashboard() {
     if (
       health &&
       health.ai_mode === "openrouter" &&
-      !health.openrouter_configured
+      !health.provider_configured
     ) {
       setError(
-        "OpenRouter is not configured. Add your free API key to backend/.env, restart the backend, then try again. Set AI_MODE=mock for offline testing.",
+        "No AI provider is configured. Add OPENROUTER_API_KEY (primary) or GROQ_API_KEY (fallback) to backend/.env, restart the backend, then try again. Set AI_MODE=mock for offline testing.",
       );
       return;
     }
 
     try {
-      setBusy("uploading");
-      const document = await uploadSyllabus(file, {
+      if (!uploadedDocument) {
+        setBusy("uploading");
+        const document = await uploadSyllabus(file as File, {
         subject_name: metadata.subject_name.trim(),
         course_code: metadata.course_code.trim() || undefined,
         exam_date: metadata.exam_date.trim() || undefined,
@@ -159,22 +166,39 @@ export function UploadDashboard() {
         institution_name: metadata.institution_name.trim() || undefined,
         exam_title: metadata.exam_title.trim() || undefined,
         logo: logo || undefined,
-      });
-      pushToast(
-        `Mapped ${document.units.length} units across ${document.page_count} pages.`,
-        "success",
-      );
+        });
+        const initial: Record<string, string[]> = {};
+        document.units.forEach((unit) => {
+          initial[String(unit.unit_number)] = unit.topics.flatMap((topic) => [
+            topic.title,
+            ...topic.subtopics.map((subtopic) => `${topic.title}::${subtopic}`),
+          ]);
+        });
+        setUploadedDocument(document);
+        setSelectedTopics(initial);
+        setExpandedUnits(Object.fromEntries(document.units.map((unit) => [unit.unit_number, true])));
+        pushToast(
+          `Extracted topics from ${document.units.length} units across ${document.page_count} pages.`,
+          "success",
+        );
+        setBusy("idle");
+        return;
+      }
 
       setBusy("starting");
       const paper = await createPaper({
-        document_id: document.document_id,
-        subject_name: document.subject_name || metadata.subject_name.trim(),
-        course_code: document.course_code || undefined,
-        exam_date: document.exam_date || undefined,
-        duration: document.duration || undefined,
-        difficulty: document.difficulty || metadata.difficulty,
-        institution_name: document.institution_name || undefined,
-        exam_title: document.exam_title || undefined,
+        document_id: uploadedDocument.document_id,
+        subject_name: uploadedDocument.subject_name || metadata.subject_name.trim(),
+        course_code: uploadedDocument.course_code || undefined,
+        exam_date: uploadedDocument.exam_date || undefined,
+        duration: uploadedDocument.duration || undefined,
+        difficulty: uploadedDocument.difficulty || metadata.difficulty,
+        institution_name: uploadedDocument.institution_name || undefined,
+        exam_title: uploadedDocument.exam_title || undefined,
+        selected_units: uploadedDocument.units
+          .filter((unit) => (selectedTopics[String(unit.unit_number)] || []).length > 0)
+          .map((unit) => unit.unit_number),
+        selected_topics: selectedTopics,
       });
       router.push(`/papers/${paper.paper_id}`);
     } catch (submitError) {
@@ -184,6 +208,38 @@ export function UploadDashboard() {
       pushToast(message, "error");
       setBusy("idle");
     }
+  }
+
+  function topicValues(unitNumber: number): string[] {
+    return selectedTopics[String(unitNumber)] || [];
+  }
+
+  function toggleTopic(unitNumber: number, value: string) {
+    const key = String(unitNumber);
+    setSelectedTopics((current) => {
+      const values = new Set(current[key] || []);
+      if (values.has(value)) values.delete(value);
+      else values.add(value);
+      return { ...current, [key]: [...values] };
+    });
+  }
+
+  function setUnitTopics(unitNumber: number, select: boolean) {
+    const unit = uploadedDocument?.units.find((item) => item.unit_number === unitNumber);
+    if (!unit) return;
+    setSelectedTopics((current) => ({
+      ...current,
+      [String(unitNumber)]: select
+        ? unit.topics.flatMap((topic) => [
+            topic.title,
+            ...topic.subtopics.map((subtopic) => `${topic.title}::${subtopic}`),
+          ])
+        : [],
+    }));
+  }
+
+  function setAllTopics(select: boolean) {
+    uploadedDocument?.units.forEach((unit) => setUnitTopics(unit.unit_number, select));
   }
 
   return (
@@ -197,12 +253,12 @@ export function UploadDashboard() {
             Upload your syllabus
           </h2>
           <p className="mt-1 text-sm leading-6 text-stone-600">
-            A text-based PDF with Unit 1 through Unit 5. We map the units and
-            generate the full 90-mark pattern.
+            A text-based PDF with Unit 1 through Unit 5. We extract topics, then
+            generate only from the topics you select.
           </p>
         </div>
         <span className="hidden shrink-0 rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 sm:inline">
-          90 marks · 25 questions
+           {uploadedDocument ? `${18 * uploadedDocument.units.filter((unit) => topicValues(unit.unit_number).length).length} marks · topics selected` : "Topic-controlled generation"}
         </span>
       </div>
 
@@ -308,6 +364,74 @@ export function UploadDashboard() {
             </div>
           )}
         </div>
+
+        {uploadedDocument ? (
+          <section className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/40 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-stone-900">Choose units, topics and subtopics</h3>
+                <p className="text-xs text-stone-600">Unchecked content will not be used for generation.</p>
+              </div>
+              <div className="flex gap-2">
+                <button type="button" className="button ghost small" onClick={() => setAllTopics(true)}>Select all</button>
+                <button type="button" className="button ghost small" onClick={() => setAllTopics(false)}>Deselect all</button>
+              </div>
+            </div>
+            {uploadedDocument.units.map((unit) => {
+              const values = topicValues(unit.unit_number);
+              return (
+                <div key={unit.unit_number} className="rounded-lg border border-stone-200 bg-white/80">
+                  <div className="flex items-center justify-between gap-2 px-3 py-2">
+                    <button
+                      type="button"
+                      className="flex flex-1 items-center gap-2 text-left font-semibold text-stone-800"
+                      onClick={() => setExpandedUnits((current) => ({ ...current, [unit.unit_number]: !current[unit.unit_number] }))}
+                    >
+                      <span>{expandedUnits[unit.unit_number] ? "▾" : "▸"}</span>
+                      Unit {unit.unit_number}: {unit.title}
+                      <span className="text-xs font-normal text-stone-500">({values.length} selected)</span>
+                    </button>
+                    <div className="flex gap-1">
+                      <button type="button" className="button ghost small" onClick={() => setUnitTopics(unit.unit_number, true)}>Select all</button>
+                      <button type="button" className="button ghost small" onClick={() => setUnitTopics(unit.unit_number, false)}>Clear</button>
+                    </div>
+                  </div>
+                  {expandedUnits[unit.unit_number] ? (
+                    <div className="space-y-2 border-t border-stone-100 px-4 py-3">
+                      {unit.topics.map((topic) => (
+                        <div key={topic.title}>
+                          <label className="flex items-center gap-2 text-sm font-semibold text-stone-800">
+                            <input
+                              type="checkbox"
+                              checked={values.includes(topic.title)}
+                              onChange={() => toggleTopic(unit.unit_number, topic.title)}
+                            />
+                            {topic.title}
+                          </label>
+                          <div className="ml-6 mt-1 grid gap-1 sm:grid-cols-2">
+                            {topic.subtopics.map((subtopic) => {
+                              const value = `${topic.title}::${subtopic}`;
+                              return (
+                                <label key={value} className="flex items-center gap-2 text-xs text-stone-600">
+                                  <input
+                                    type="checkbox"
+                                    checked={values.includes(value)}
+                                    onChange={() => toggleTopic(unit.unit_number, value)}
+                                  />
+                                  {subtopic}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </section>
+        ) : null}
 
         <Field label="Institution logo" hint="Optional · PNG, JPG/JPEG, WEBP · max 2 MB">
           <input
@@ -444,8 +568,12 @@ export function UploadDashboard() {
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-stone-200 bg-stone-50/80 px-4 py-3">
           <p className="text-xs leading-5 text-stone-500">
-            Max marks are fixed at <strong className="text-stone-700">90</strong>:
-            Part A 15, Part B 25, Part C 50.
+             Selected-unit total: <strong className="text-stone-700">
+               {uploadedDocument
+                 ? 18 * uploadedDocument.units.filter((unit) => topicValues(unit.unit_number).length).length
+                 : 0}
+             </strong> marks:
+             Part A 3, Part B 5, Part C 10 per selected unit (18 marks per unit).
           </p>
           <span className="rounded-full bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-600 ring-1 ring-stone-200">
             Pattern locked
@@ -467,10 +595,10 @@ export function UploadDashboard() {
           disabled={busy !== "idle"}
           className="group inline-flex w-full items-center justify-center gap-2 rounded-xl bg-stone-900 px-5 py-3.5 text-sm font-semibold text-amber-50 shadow-lg shadow-stone-900/15 transition hover:-translate-y-0.5 hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-70 disabled:hover:translate-y-0"
         >
-          {busy === "idle" ? (
+           {busy === "idle" ? (
             <>
               <Sparkles className="h-4 w-4 text-amber-300" />
-              Generate question paper &amp; answer key
+              {uploadedDocument ? "Generate questions" : "Extract topics"}
               <ArrowRight className="h-4 w-4 transition group-hover:translate-x-0.5" />
             </>
           ) : (

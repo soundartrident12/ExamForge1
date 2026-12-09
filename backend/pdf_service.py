@@ -278,6 +278,7 @@ class ExamContext:
     max_marks: int = 90
     difficulty: str = "Balanced"
     logo_data: str | None = None
+    selected_units: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -543,7 +544,9 @@ def _logo_image(
         return None
 
 
-def _header(ctx: ExamContext, *, answer_key: bool = False) -> list:
+def _header(
+    ctx: ExamContext, *, answer_key: bool = False, part_c_count: int | None = None
+) -> list:
     styles = _styles()
     story: list = []
     logo = _logo_image(ctx.logo_data)
@@ -596,10 +599,12 @@ def _header(ctx: ExamContext, *, answer_key: bool = False) -> list:
     if answer_key:
         story.append(Spacer(1, 2 * mm))
         story.append(Paragraph("ANSWER KEY &nbsp;—&nbsp; FOR EXAMINER USE", styles["exam_title"]))
+    unit_count = len(ctx.selected_units) or 5
+    essay_count = part_c_count if part_c_count is not None else unit_count
     instructions = (
-        "<b>Instructions:</b> 1. Answer all parts. 2. Part A has 15 MCQs carrying 1 mark each. "
-        "3. Part B has 5 short-answer questions carrying 5 marks each. "
-        "4. Part C has 5 either/or essay questions carrying 10 marks each; choose one from each pair. "
+        f"<b>Instructions:</b> 1. Answer all parts. 2. Part A has {3 * unit_count} MCQs carrying 1 mark each. "
+        f"3. Part B has {unit_count} short-answer questions carrying 5 marks each. "
+        f"4. Part C has {essay_count} either/or essay questions carrying 10 marks each; choose one from each pair. "
         "5. Write answers clearly and legibly."
     )
     instruction_box = Table([[Paragraph(instructions, styles["instructions"])]], colWidths=[168 * mm])
@@ -810,22 +815,21 @@ def generate_question_paper_pdf(
     output_path: str | Path,
 ) -> Path:
     styles = _styles()
-    story = _header(ctx)
     by_number = {item.question_number: item for item in questions if item.variant == ""}
+    part_a = sorted([q for q in questions if q.part == "A"], key=lambda item: item.question_number)
+    part_b = sorted([q for q in questions if q.part == "B"], key=lambda item: item.question_number)
+    part_c_numbers = sorted({q.question_number for q in questions if q.part == "C"})
+    story = _header(ctx, part_c_count=len(part_c_numbers))
 
-    story.extend(_part_heading("PART A — MULTIPLE CHOICE QUESTIONS", "(15 × 1 = 15 Marks)"))
-    for number in range(1, 16):
-        question = by_number.get(number)
-        if question:
-            story.append(_mcq_block(question))
+    story.extend(_part_heading("PART A — MULTIPLE CHOICE QUESTIONS", f"({len(part_a)} × 1 = {len(part_a)} Marks)"))
+    for question in part_a:
+        story.append(_mcq_block(question))
 
     story.append(PageBreak())
-    story.extend(_part_heading("PART B — SHORT ANSWER QUESTIONS", "(5 × 5 = 25 Marks)"))
+    story.extend(_part_heading("PART B — SHORT ANSWER QUESTIONS", f"({len(part_b)} × 5 = {len(part_b) * 5} Marks)"))
     story.append(Paragraph("Answer the following questions in brief.", styles["section_note"]))
-    for number in range(16, 21):
-        question = by_number.get(number)
-        if question:
-            story.append(
+    for question in part_b:
+        story.append(
                 KeepTogether(
                     [
                         _question_row(
@@ -841,9 +845,9 @@ def generate_question_paper_pdf(
                 )
             )
 
-    story.extend(_part_heading("PART C — ESSAY / EITHER-OR QUESTIONS", "(5 × 10 = 50 Marks)"))
+    story.extend(_part_heading("PART C — ESSAY / EITHER-OR QUESTIONS", f"({len(part_c_numbers)} × 10 = {len(part_c_numbers) * 10} Marks)"))
     story.append(Paragraph("Answer either (a) or (b) from each pair.", styles["section_note"]))
-    for number in range(21, 26):
+    for number in part_c_numbers:
         pair = sorted(
             [q for q in questions if q.question_number == number],
             key=lambda item: item.variant,
@@ -877,7 +881,8 @@ def generate_answer_key_pdf(
     output_path: str | Path,
 ) -> Path:
     styles = _styles()
-    story = _header(ctx, answer_key=True)
+    part_c_numbers = sorted({q.question_number for q in questions if q.part == "C"})
+    story = _header(ctx, answer_key=True, part_c_count=len(part_c_numbers))
     story.append(Spacer(1, 2 * mm))
     story.append(
         Paragraph(
@@ -886,17 +891,20 @@ def generate_answer_key_pdf(
             styles["section_note"],
         )
     )
-    story.extend(_part_heading("PART A — MCQ ANSWERS", "(15 × 1 = 15 Marks)"))
-    for question in sorted([q for q in questions if q.part == "A"], key=lambda item: item.question_number):
+    part_a = sorted([q for q in questions if q.part == "A"], key=lambda item: item.question_number)
+    part_b = sorted([q for q in questions if q.part == "B"], key=lambda item: item.question_number)
+    part_c_numbers = sorted({q.question_number for q in questions if q.part == "C"})
+    story.extend(_part_heading("PART A — MCQ ANSWERS", f"({len(part_a)} × 1 = {len(part_a)} Marks)"))
+    for question in part_a:
         story.extend(_answer_block(question, include_full_question=True))
 
     story.append(PageBreak())
-    story.extend(_part_heading("PART B — SHORT ANSWER KEY", "(5 × 5 = 25 Marks)"))
-    for question in sorted([q for q in questions if q.part == "B"], key=lambda item: item.question_number):
+    story.extend(_part_heading("PART B — SHORT ANSWER KEY", f"({len(part_b)} × 5 = {len(part_b) * 5} Marks)"))
+    for question in part_b:
         story.append(KeepTogether(_answer_block(question, include_full_question=True)))
 
-    story.extend(_part_heading("PART C — ESSAY ANSWER OUTLINES", "(5 × 10 = 50 Marks)"))
-    for number in range(21, 26):
+    story.extend(_part_heading("PART C — ESSAY ANSWER OUTLINES", f"({len(part_c_numbers)} × 10 = {len(part_c_numbers) * 10} Marks)"))
+    for number in part_c_numbers:
         pair = sorted(
             [q for q in questions if q.question_number == number],
             key=lambda item: item.variant,

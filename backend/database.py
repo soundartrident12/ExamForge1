@@ -44,6 +44,17 @@ async def init_db() -> None:
             "ALTER TABLE questions ADD COLUMN IF NOT EXISTS course_outcome VARCHAR(5) NOT NULL DEFAULT 'CO1'",
             "ALTER TABLE documents ADD COLUMN IF NOT EXISTS logo_data TEXT",
             "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS logo_data TEXT",
+            "ALTER TABLE document_units ADD COLUMN IF NOT EXISTS topics JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS selected_units JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS selected_topics JSONB NOT NULL DEFAULT '{}'::jsonb",
+            # File-system storage metadata. Only relative paths are persisted.
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS stored_filename VARCHAR(255)",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS relative_file_path TEXT",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS mime_type VARCHAR(100) NOT NULL DEFAULT 'application/pdf'",
+            "ALTER TABLE documents ALTER COLUMN stored_path DROP NOT NULL",
+            "CREATE INDEX IF NOT EXISTS ix_documents_relative_file_path ON documents (relative_file_path)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_paper_documents_current "
+            "ON paper_documents (paper_id, document_type) WHERE is_current",
             "UPDATE questions SET course_outcome = 'CO' || unit_number "
             "WHERE unit_number BETWEEN 1 AND 5",
         )

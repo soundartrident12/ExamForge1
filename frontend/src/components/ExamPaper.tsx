@@ -56,6 +56,10 @@ function TagBadge({ question }: { question: Question }) {
   );
 }
 
+function unitCount(paper: PaperDetail): number {
+  return paper.selected_units.length || 5;
+}
+
 function EditButton({
   question,
   onEdit,
@@ -129,6 +133,13 @@ export function ExamPaper({
   const shorts = paper.questions
     .filter((question) => question.part === "B")
     .sort((a, b) => a.question_number - b.question_number);
+  const essayNumbers = Array.from(
+    new Set(
+      paper.questions
+        .filter((question) => question.part === "C")
+        .map((question) => question.question_number),
+    ),
+  ).sort((a, b) => a - b);
 
   return (
     <article className="paper-sheet grain mx-auto w-full max-w-4xl rounded-sm px-6 py-8 sm:px-10 sm:py-10 lg:px-14">
@@ -179,8 +190,8 @@ export function ExamPaper({
         </div>
         <div className="mt-4 rounded border border-stone-300 bg-stone-50/70 px-4 py-2.5 text-left text-[11px] leading-5 text-stone-600">
           <strong className="text-stone-800">Instructions:</strong> Answer all parts.
-          Part A contains 15 MCQs (1 mark each). Part B contains 5 short-answer
-          questions (5 marks each). Part C contains 5 either/or essay questions
+          Part A contains {3 * unitCount(paper)} MCQs (1 mark each). Part B contains {unitCount(paper)} short-answer
+          questions (5 marks each). Part C contains {unitCount(paper)} either/or essay questions
           (10 marks each); answer either (a) or (b) from every pair.
         </div>
       </header>
@@ -190,7 +201,9 @@ export function ExamPaper({
           <h2 className="font-serif text-base font-bold uppercase tracking-[0.1em] text-stone-950">
             Part A — Multiple Choice Questions
           </h2>
-          <p className="mt-0.5 text-xs italic text-stone-500">(15 × 1 = 15 Marks)</p>
+          <p className="mt-0.5 text-xs italic text-stone-500">
+            ({3 * unitCount(paper)} × 1 = {3 * unitCount(paper)} Marks)
+          </p>
         </div>
         <div className="mt-3">
           {mcqs.map((question) => (
@@ -210,7 +223,9 @@ export function ExamPaper({
           <h2 className="font-serif text-base font-bold uppercase tracking-[0.1em] text-stone-950">
             Part B — Short Answer Questions
           </h2>
-          <p className="mt-0.5 text-xs italic text-stone-500">(5 × 5 = 25 Marks)</p>
+          <p className="mt-0.5 text-xs italic text-stone-500">
+            ({unitCount(paper)} × 5 = {unitCount(paper) * 5} Marks)
+          </p>
         </div>
         <div className="mt-3">
           {shorts.map((question) => (
@@ -243,13 +258,15 @@ export function ExamPaper({
           <h2 className="font-serif text-base font-bold uppercase tracking-[0.1em] text-stone-950">
             Part C — Essay / Either-Or Questions
           </h2>
-          <p className="mt-0.5 text-xs italic text-stone-500">(5 × 10 = 50 Marks)</p>
+          <p className="mt-0.5 text-xs italic text-stone-500">
+            ({essayNumbers.length} × 10 = {essayNumbers.length * 10} Marks)
+          </p>
           <p className="mt-1 text-xs text-stone-500">
             Answer either (a) or (b) from each pair.
           </p>
         </div>
         <div className="mt-3 space-y-6">
-          {[21, 22, 23, 24, 25].map((number) => {
+          {essayNumbers.map((number) => {
             const pair = paper.questions
               .filter((question) => question.question_number === number)
               .sort((a, b) => a.variant.localeCompare(b.variant));

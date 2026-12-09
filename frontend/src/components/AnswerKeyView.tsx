@@ -20,6 +20,10 @@ function TagBadge({ entry }: { entry: AnswerKeyEntry }) {
   );
 }
 
+function unitCount(paper: PaperDetail): number {
+  return paper.selected_units.length || 5;
+}
+
 function EditButton({
   entry,
   onEdit,
@@ -103,6 +107,13 @@ export function AnswerKeyView({
   const shorts = entries
     .filter((entry) => entry.question.part === "B")
     .sort((a, b) => a.question.question_number - b.question.question_number);
+  const essayNumbers = Array.from(
+    new Set(
+      entries
+        .filter((entry) => entry.question.part === "C")
+        .map((entry) => entry.question.question_number),
+    ),
+  ).sort((a, b) => a - b);
 
   return (
     <article className="paper-sheet grain mx-auto w-full max-w-4xl rounded-sm px-6 py-8 sm:px-10 sm:py-10 lg:px-14">
@@ -142,7 +153,9 @@ export function AnswerKeyView({
           <h2 className="font-serif text-base font-bold uppercase tracking-[0.1em] text-stone-950">
             Part A — MCQ Answers
           </h2>
-          <p className="mt-0.5 text-xs italic text-stone-500">(15 × 1 = 15 Marks)</p>
+          <p className="mt-0.5 text-xs italic text-stone-500">
+            ({3 * unitCount(paper)} × 1 = {3 * unitCount(paper)} Marks)
+          </p>
         </div>
         <div className="mt-3 divide-y divide-stone-100">
           {mcqs.map((entry) => {
@@ -186,7 +199,9 @@ export function AnswerKeyView({
           <h2 className="font-serif text-base font-bold uppercase tracking-[0.1em] text-stone-950">
             Part B — Short Answer Key
           </h2>
-          <p className="mt-0.5 text-xs italic text-stone-500">(5 × 5 = 25 Marks)</p>
+          <p className="mt-0.5 text-xs italic text-stone-500">
+            ({unitCount(paper)} × 5 = {unitCount(paper) * 5} Marks)
+          </p>
         </div>
         <div className="mt-3 space-y-5">
           {shorts.map((entry) => {
@@ -227,10 +242,12 @@ export function AnswerKeyView({
           <h2 className="font-serif text-base font-bold uppercase tracking-[0.1em] text-stone-950">
             Part C — Essay Answer Outlines
           </h2>
-          <p className="mt-0.5 text-xs italic text-stone-500">(5 × 10 = 50 Marks)</p>
+          <p className="mt-0.5 text-xs italic text-stone-500">
+            ({essayNumbers.length} × 10 = {essayNumbers.length * 10} Marks)
+          </p>
         </div>
         <div className="mt-3 space-y-6">
-          {[21, 22, 23, 24, 25].map((number) => {
+          {essayNumbers.map((number) => {
             const pair = [byKey.get(`${number}a`), byKey.get(`${number}b`)].filter(
               (entry): entry is AnswerKeyEntry => Boolean(entry),
             );

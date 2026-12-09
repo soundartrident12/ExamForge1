@@ -154,13 +154,25 @@ class EssayPairItem(BaseModel):
         return self
 
 
+class TopicItem(BaseModel):
+    title: str = Field(min_length=2, max_length=255)
+    subtopics: list[str] = Field(default_factory=list, max_length=20)
+
+
+class UnitTopics(BaseModel):
+    unit_number: int = Field(ge=1, le=50)
+    unit_title: str = Field(default="")
+    topics: list[TopicItem] = Field(default_factory=list, max_length=50)
+
+
 class UnitGeneration(BaseModel):
-    """Validated LLM output for one unit (3 MCQs + short + either/or pair)."""
+    """Validated LLM output for one unit (3 MCQs + short + one either/or pair)."""
 
     unit_title: str = Field(default="", max_length=255)
     mcqs: list[OptionMCQ] = Field(min_length=3, max_length=3)
     short_question: ShortQuestionItem
-    essay_pair: EssayPairItem
+    essay_pair: EssayPairItem | None = None
+    essay_pairs: list[EssayPairItem] = Field(default_factory=list, max_length=2)
 
     @field_validator("unit_title")
     @classmethod
@@ -172,11 +184,19 @@ class UnitGeneration(BaseModel):
         stems = [item.question.casefold() for item in self.mcqs]
         if len(set(stems)) != len(stems):
             raise ValueError("The three MCQs in a unit must be distinct")
+        if not self.essay_pairs and self.essay_pair is not None:
+            self.essay_pairs = [self.essay_pair]
+        if not self.essay_pairs:
+            raise ValueError("Each generated unit must contain one either/or essay pair")
+        # Exactly one either/or pair is used per unit. If a model still returns
+        # extra pairs, keep the first one so the paper pattern stays fixed.
+        self.essay_pairs = self.essay_pairs[:1]
+        self.essay_pair = self.essay_pairs[0]
         return self
 
     @property
     def item_count(self) -> int:
-        return 6
+        return 5
 
 
 class ChunkAssignment(BaseModel):
@@ -209,7 +229,7 @@ class AnswerDraft(BaseModel):
 
 
 class DraftQuestion(BaseModel):
-    question_number: int = Field(ge=1, le=25)
+    question_number: int = Field(ge=1, le=500)
     part: Literal["A", "B", "C"]
     unit_number: int = Field(ge=1, le=5)
     kind: Literal["mcq", "short", "essay"]
@@ -254,9 +274,47 @@ class DraftQuestion(BaseModel):
 
 class ExamPaperDraft(BaseModel):
     questions: list[DraftQuestion]
+    selected_units: list[int] | None = None
 
     @model_validator(mode="after")
     def _strict_pattern(self) -> ExamPaperDraft:
+        if self.selected_units is not None:
+            units = sorted(set(self.selected_units))
+            if not units:
+                raise ValueError("At least one unit must be selected")
+            expected: dict[tuple[int, str], tuple[str, str, int, int]] = {}
+            question_number = 1
+            for index, unit in enumerate(units):
+                for _ in range(3):
+                    expected[(question_number, "")] = ("A", "mcq", unit, 1)
+                    question_number += 1
+            for unit in units:
+                expected[(question_number, "")] = ("B", "short", unit, 5)
+                question_number += 1
+            for unit in units:
+                # Exactly one 10-mark either/or pair per selected unit. Both
+                # alternatives share one question number (e.g. 21a / 21b).
+                expected[(question_number, "a")] = ("C", "essay", unit, 10)
+                expected[(question_number, "b")] = ("C", "essay", unit, 10)
+                question_number += 1
+            actual = {(q.question_number, q.variant): q for q in self.questions}
+            if set(actual) != set(expected):
+                raise ValueError("Paper does not match the selected-unit question pattern")
+            for key, (part, kind, unit, marks) in expected.items():
+                question = actual[key]
+                if (question.part, question.kind, question.unit_number, question.marks) != (
+                    part, kind, unit, marks
+                ):
+                    raise ValueError(f"Invalid slot metadata for Q{key[0]}{key[1]}")
+            total = sum(
+                next(q.marks for q in self.questions if q.question_number == number)
+                for number in sorted({q.question_number for q in self.questions})
+            )
+            expected_total = 18 * len(units)
+            if total != expected_total:
+                raise ValueError(f"Paper must total {expected_total} marks, got {total}")
+            return self
+
         expected: dict[tuple[int, str], tuple[str, str, int, int]] = {}
         for number in range(1, 16):
             expected[(number, "")] = ("A", "mcq", math.ceil(number / 3), 1)
@@ -314,6 +372,7 @@ class UnitSummary(BaseModel):
     char_count: int
     page_start: int
     page_end: int
+    topics: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DocumentResponse(BaseModel):
@@ -344,6 +403,8 @@ class PaperCreateRequest(BaseModel):
     difficulty: Difficulty | None = None
     institution_name: str | None = Field(default=None, max_length=255)
     exam_title: str | None = Field(default=None, max_length=255)
+    selected_units: list[int] | None = None
+    selected_topics: dict[str, list[str]] | None = None
 
 
 class UnitProgress(BaseModel):
@@ -437,6 +498,8 @@ class PaperDetail(BaseModel):
     questions: list[QuestionOut]
     created_at: datetime
     completed_at: datetime | None
+    selected_units: list[int] = Field(default_factory=list)
+    selected_topics: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class PaperStatusOut(BaseModel):
@@ -460,6 +523,8 @@ class AnswerKeyResponse(BaseModel):
     max_marks: int
     logo_data: str | None = None
     entries: list[AnswerKeyEntry]
+    selected_units: list[int] = Field(default_factory=list)
+    selected_topics: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class RegenerateRequest(BaseModel):
@@ -501,6 +566,8 @@ class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     database: bool
     openrouter_configured: bool
+    groq_configured: bool = False
+    provider_configured: bool = False
     ai_mode: str
     model: str
     version: str
