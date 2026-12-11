@@ -10,6 +10,10 @@ import type {
   QuestionUpdate,
   RegenerateResponse,
 } from "@/lib/types";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 
 interface QuestionEditDialogProps {
   paperId: string;
@@ -19,8 +23,8 @@ interface QuestionEditDialogProps {
   onSaved: (result: RegenerateResponse) => void;
 }
 
-const inputClass =
-  "w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 outline-none transition focus:border-ember focus:ring-2 focus:ring-orange-200/60";
+const selectClass =
+  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50";
 
 function linesToArray(value: string): string[] {
   return value
@@ -112,7 +116,7 @@ export function QuestionEditDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-stone-950/45 p-4 backdrop-blur-sm sm:p-8"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-3 backdrop-blur-sm sm:p-8"
       role="dialog"
       aria-modal="true"
       aria-label={`Edit ${label}`}
@@ -122,52 +126,51 @@ export function QuestionEditDialog({
     >
       <form
         onSubmit={handleSubmit}
-        className="my-4 w-full max-w-2xl rounded-2xl border border-stone-200 bg-stone-50 shadow-2xl"
+        className="my-2 w-full max-w-2xl overflow-hidden rounded-xl border border-border bg-background shadow-2xl sm:my-4"
       >
-        <div className="flex items-start justify-between gap-4 border-b border-stone-200 px-5 py-4">
-          <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ember">
+        <div className="flex items-start justify-between gap-4 border-b border-border px-4 py-4 sm:px-5">
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
               Edit question
             </p>
-            <h2 className="mt-1 font-serif text-xl font-bold text-stone-900">
+            <h2 className="mt-1 truncate text-lg font-semibold tracking-tight text-foreground">
               {label}
             </h2>
-            <p className="mt-1 text-xs text-stone-500">
+            <p className="mt-1 text-xs text-muted-foreground">
               Unit {question.unit_number} · {question.course_outcome} ·{" "}
               {question.marks} mark{question.marks === 1 ? "" : "s"}
             </p>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon"
             onClick={onClose}
-            className="rounded-full p-1.5 text-stone-500 transition hover:bg-stone-200 hover:text-stone-900"
+            className="size-8 shrink-0 rounded-full text-muted-foreground"
             aria-label="Close editor"
           >
-            <X className="h-5 w-5" />
-          </button>
+            <X />
+          </Button>
         </div>
 
-        <div className="max-h-[70vh] space-y-4 overflow-y-auto px-5 py-5">
-          <label className="block">
-            <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-              Question text
-            </span>
-            <textarea
+        <div className="max-h-[70vh] space-y-4 overflow-y-auto px-4 py-5 sm:px-5">
+          <div className="space-y-1.5">
+            <Label htmlFor="question-text">Question text</Label>
+            <Textarea
+              id="question-text"
               required
               rows={3}
-              className={inputClass}
               value={text}
               onChange={(event) => setText(event.target.value)}
             />
-          </label>
+          </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <label className="block">
-              <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                Bloom level
-              </span>
+            <div className="space-y-1.5">
+              <Label htmlFor="bloom-level">Bloom level</Label>
               <select
-                className={inputClass}
+                id="bloom-level"
+                className={selectClass}
                 value={bloomLevel}
                 onChange={(event) => setBloomLevel(event.target.value as BloomLevel)}
               >
@@ -176,12 +179,10 @@ export function QuestionEditDialog({
                 <option value="K3">K3 — Apply</option>
                 <option value="K4">K4 — Analyse</option>
               </select>
-            </label>
-            <div>
-              <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                Course outcome
-              </span>
-              <div className="rounded-lg border border-stone-200 bg-stone-100 px-3 py-2 text-sm text-stone-600">
+            </div>
+            <div className="space-y-1.5">
+              <span className="text-sm font-medium text-foreground">Course outcome</span>
+              <div className="rounded-md border border-border bg-muted px-3 py-2 text-sm text-muted-foreground">
                 {question.course_outcome} — mapped to Unit {question.unit_number}
               </div>
             </div>
@@ -190,17 +191,14 @@ export function QuestionEditDialog({
           {isMcq ? (
             <>
               <div className="space-y-2">
-                <span className="block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                  Options
-                </span>
+                <span className="text-sm font-medium text-foreground">Options</span>
                 {options.map((option, index) => (
-                  <label key={index} className="flex items-center gap-2">
-                    <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-stone-200 text-xs font-bold text-stone-700">
+                  <div key={index} className="flex items-center gap-2">
+                    <span className="grid size-7 shrink-0 place-items-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                       {"ABCD"[index]}
                     </span>
-                    <input
+                    <Input
                       required
-                      className={inputClass}
                       value={option}
                       onChange={(event) =>
                         setOptions((current) =>
@@ -210,16 +208,15 @@ export function QuestionEditDialog({
                         )
                       }
                     />
-                  </label>
+                  </div>
                 ))}
               </div>
               <div className="grid gap-4 sm:grid-cols-[150px_1fr]">
-                <label className="block">
-                  <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                    Correct option
-                  </span>
+                <div className="space-y-1.5">
+                  <Label htmlFor="correct-option">Correct option</Label>
                   <select
-                    className={inputClass}
+                    id="correct-option"
+                    className={selectClass}
                     value={correctOption}
                     onChange={(event) =>
                       setCorrectOption(event.target.value as "A" | "B" | "C" | "D")
@@ -231,87 +228,78 @@ export function QuestionEditDialog({
                       </option>
                     ))}
                   </select>
-                </label>
-                <label className="block">
-                  <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                    Explanation
-                  </span>
-                  <textarea
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="explanation">Explanation</Label>
+                  <Textarea
+                    id="explanation"
                     rows={2}
-                    className={inputClass}
                     value={explanation}
                     onChange={(event) => setExplanation(event.target.value)}
                   />
-                </label>
+                </div>
               </div>
             </>
           ) : (
             <>
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                  Model answer (optional)
-                </span>
-                <textarea
+              <div className="space-y-1.5">
+                <Label htmlFor="model-answer">
+                  Model answer{" "}
+                  <span className="font-normal text-muted-foreground">(optional)</span>
+                </Label>
+                <Textarea
+                  id="model-answer"
                   rows={3}
-                  className={inputClass}
                   value={answerText}
                   onChange={(event) => setAnswerText(event.target.value)}
                 />
-              </label>
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                  Key points <span className="normal-case text-stone-400">(one per line)</span>
-                </span>
-                <textarea
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="key-points">
+                  Key points{" "}
+                  <span className="font-normal text-muted-foreground">(one per line)</span>
+                </Label>
+                <Textarea
+                  id="key-points"
                   required
                   rows={5}
-                  className={inputClass}
                   value={keyPoints}
                   onChange={(event) => setKeyPoints(event.target.value)}
                 />
-              </label>
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-stone-600">
-                  Marking rubric <span className="normal-case text-stone-400">(one per line)</span>
-                </span>
-                <textarea
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="rubric">
+                  Marking rubric{" "}
+                  <span className="font-normal text-muted-foreground">(one per line)</span>
+                </Label>
+                <Textarea
+                  id="rubric"
                   rows={4}
-                  className={inputClass}
                   value={rubric}
                   onChange={(event) => setRubric(event.target.value)}
                 />
-              </label>
+              </div>
             </>
           )}
 
           {error ? (
-            <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
+            <p
+              role="alert"
+              className="rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+            >
               {error}
             </p>
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-stone-200 px-5 py-4">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={saving}
-            className="rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 transition hover:bg-stone-100 disabled:opacity-50"
-          >
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-muted/30 px-4 py-3 sm:px-5">
+          <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
             Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-2 rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-amber-50 transition hover:bg-stone-800 disabled:opacity-60"
-          >
-            {saving ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
+          </Button>
+          <Button type="submit" disabled={saving}>
+            {saving ? <Loader2 className="animate-spin" /> : <Save />}
             {saving ? "Saving…" : "Save changes"}
-          </button>
+          </Button>
         </div>
       </form>
     </div>

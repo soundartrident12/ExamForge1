@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 
 from models import Document, PaperDocument, QuestionPaper
 from storage_service import (
+    ANSWER_KEY_DOCX,
     ANSWER_KEY_PDF,
     QUESTION_DOCX,
     QUESTION_PDF,
@@ -163,7 +164,7 @@ def test_path_traversal_is_rejected():
 # ---------------------------------------------------------------------------
 
 
-def test_generation_registers_three_documents(client, sample_pdf_path):
+def test_generation_registers_four_documents(client, sample_pdf_path):
     body = _upload(client, sample_pdf_path)
     paper_id = _create_paper(client, body["document_id"])
     status = _wait_for_ready(client, paper_id)
@@ -172,13 +173,19 @@ def test_generation_registers_three_documents(client, sample_pdf_path):
     rows = _fetch_paper_documents(client, paper_id)
     current = [row for row in rows if row.is_current]
     by_type = {row.document_type: row for row in current}
-    assert set(by_type) == {QUESTION_PDF, QUESTION_DOCX, ANSWER_KEY_PDF}
+    assert set(by_type) == {
+        QUESTION_PDF,
+        QUESTION_DOCX,
+        ANSWER_KEY_PDF,
+        ANSWER_KEY_DOCX,
+    }
     assert all(row.version == 1 for row in current)
 
     expected_folders = {
         QUESTION_PDF: "generated/question_papers/",
         QUESTION_DOCX: "generated/question_papers/",
         ANSWER_KEY_PDF: "generated/answer_keys/",
+        ANSWER_KEY_DOCX: "generated/answer_keys/",
     }
     for document_type, row in by_type.items():
         assert not _is_absolute(row.relative_file_path)
@@ -211,10 +218,25 @@ def test_generation_registers_three_documents(client, sample_pdf_path):
     assert answer.status_code == 200, answer.text
     assert answer.content.startswith(b"%PDF")
 
+    answer_docx = client.get(f"/api/papers/{paper_id}/download/answer-key-docx")
+    assert answer_docx.status_code == 200, answer_docx.text
+    assert answer_docx.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    assert answer_docx.content.startswith(b"PK")
+    key_text = "\n".join(
+        paragraph.text
+        for paragraph in WordDocument(io.BytesIO(answer_docx.content)).paragraphs
+    )
+    assert "ANSWER KEY" in key_text
+    assert "PART C" in key_text
+    assert "OR" in key_text
+
     # Legacy export routes must keep working.
     assert client.get(f"/api/export/{paper_id}/questions").status_code == 200
     assert client.get(f"/api/export/{paper_id}/answers").status_code == 200
     assert client.get(f"/api/export/{paper_id}/questions.docx").status_code == 200
+    assert client.get(f"/api/export/{paper_id}/answers.docx").status_code == 200
 
     unknown = client.get(f"/api/papers/{uuid.uuid4()}/download/pdf")
     assert unknown.status_code == 404
@@ -244,7 +266,12 @@ def test_edit_versions_documents_without_overwriting_old_file(client, sample_pdf
 
     after_rows = _fetch_paper_documents(client, paper_id)
     current = {row.document_type: row for row in after_rows if row.is_current}
-    assert set(current) == {QUESTION_PDF, QUESTION_DOCX, ANSWER_KEY_PDF}
+    assert set(current) == {
+        QUESTION_PDF,
+        QUESTION_DOCX,
+        ANSWER_KEY_PDF,
+        ANSWER_KEY_DOCX,
+    }
     for document_type, row in current.items():
         assert row.version == before[document_type].version + 1
         assert row.relative_file_path != before[document_type].relative_file_path
@@ -310,8 +337,10 @@ def test_documents_persist_across_app_restart(sample_pdf_path):
     from fastapi.testclient import TestClient
 
     import main
+    from conftest import _authenticate
 
     with TestClient(main.app) as first:
+        _authenticate(first)
         body = _upload(first, sample_pdf_path)
         paper_id = _create_paper(first, body["document_id"])
         assert _wait_for_ready(first, paper_id)["status"] == "ready"
@@ -321,6 +350,7 @@ def test_documents_persist_across_app_restart(sample_pdf_path):
 
     # A fresh app instance (new lifespan) must serve the same files.
     with TestClient(main.app) as second:
+        _authenticate(second)
         pdf = second.get(f"/api/papers/{paper_id}/download/pdf")
         assert pdf.status_code == 200
         assert pdf.content.startswith(b"%PDF")

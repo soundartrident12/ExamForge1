@@ -1,5 +1,7 @@
 import type {
   AnswerKeyResponse,
+  AuthResponse,
+  AuthSession,
   CreatePaperMetadata,
   DocumentResponse,
   HealthResponse,
@@ -7,9 +9,36 @@ import type {
   PaperDetail,
   PaperStatusResponse,
   PaperSummary,
+  PatternInput,
   QuestionUpdate,
   RegenerateResponse,
+  SavedPattern,
+  Teacher,
+  TeacherUpdate,
   UploadMetadata,
+  Flashcard,
+  FlashcardDeck,
+  MindMap,
+  MindMapInput,
+  MindMapNode,
+  NoteInput,
+  PracticeQuiz,
+  QuizAttempt,
+  RevisionInput,
+  RevisionPlan,
+  ScheduleInput,
+  ScheduleSession,
+  StudyDashboard,
+  StudyNote,
+  StudyPlan,
+  StudyPlanInput,
+  StudyPlanSummary,
+  StudyProgress,
+  StudySchedule,
+  StudyScope,
+  TimeAllocation,
+  TimeAllocationInput,
+  TimeAllocationItem,
 } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(
@@ -27,16 +56,54 @@ export class ApiError extends Error {
   }
 }
 
+interface ApiFetchOptions {
+  /**
+   * Statuses the caller handles as normal control flow. The request still
+   * throws an ApiError, but the failure is not logged as a development error.
+   */
+  expectedStatuses?: readonly number[];
+}
+
+const GENERIC_ERROR_DETAILS = new Set([
+  "Not Found",
+  "Unauthorized",
+  "Forbidden",
+  "Internal Server Error",
+  "Unprocessable Entity",
+]);
+
+function describeApiFailure(status: number, detail: string | null): string {
+  if (detail && !GENERIC_ERROR_DETAILS.has(detail)) {
+    return detail;
+  }
+  switch (status) {
+    case 401:
+      return "Authentication required. Please sign in again.";
+    case 403:
+      return "Access denied. This item belongs to another teacher or your session lacks permission.";
+    case 404:
+      return "The requested item or endpoint was not found (404). It may have been deleted, or the backend server may be running an older version. Restart the API server if this continues.";
+    case 422:
+      return "The request data was invalid (422). Check the form values and try again.";
+    case 500:
+      return "The backend hit an internal server error (500). Check the API logs and try again.";
+    default:
+      return `Request failed (${status}).`;
+  }
+}
+
 async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
   timeoutMs = 30_000,
+  options: ApiFetchOptions = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${API_URL}${path}`, {
       ...init,
+      credentials: "include",
       signal: controller.signal,
       headers: {
         Accept: "application/json",
@@ -46,20 +113,29 @@ async function apiFetch<T>(
     });
 
     if (!response.ok) {
-      let message = `Request failed (${response.status})`;
+      let detail: string | null = null;
       try {
         const body = await response.json();
         if (typeof body.detail === "string") {
-          message = body.detail;
+          detail = body.detail;
         } else if (Array.isArray(body.detail)) {
-          message = body.detail
+          detail = body.detail
             .map((item: { msg?: string; loc?: string[] }) => item.msg || "Invalid input")
             .join("; ");
         }
       } catch {
-        // Keep the status-based message.
+        // Fall through to the status-based message.
       }
-      throw new ApiError(message, response.status);
+      if (
+        process.env.NODE_ENV === "development" &&
+        !options.expectedStatuses?.includes(response.status)
+      ) {
+        console.error(
+          `[api] ${init.method ?? "GET"} ${path} failed with ${response.status}`,
+          detail ?? "(no detail)",
+        );
+      }
+      throw new ApiError(describeApiFailure(response.status, detail), response.status);
     }
 
     if (response.status === 204) {
@@ -87,6 +163,141 @@ async function apiFetch<T>(
 
 export function getApiUrl(): string {
   return API_URL;
+}
+
+// ---------------------------------------------------------------------------
+// Teacher authentication
+// ---------------------------------------------------------------------------
+
+export async function getCurrentTeacher(): Promise<Teacher> {
+  // An anonymous visitor has no session, so 401 is the expected response here.
+  // It is still surfaced as an ApiError for the caller to handle.
+  const result = await apiFetch<AuthResponse>(
+    "/api/auth/me",
+    {},
+    10_000,
+    { expectedStatuses: [401] },
+  );
+  return result.teacher;
+}
+
+export async function loginTeacher(
+  email: string,
+  password: string,
+): Promise<Teacher> {
+  const result = await apiFetch<AuthResponse>(
+    "/api/auth/login",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    },
+    20_000,
+  );
+  return result.teacher;
+}
+
+export async function registerTeacher(input: {
+  email: string;
+  password: string;
+  full_name?: string;
+}): Promise<Teacher> {
+  const result = await apiFetch<AuthResponse>(
+    "/api/auth/register",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    20_000,
+  );
+  return result.teacher;
+}
+
+export async function logoutTeacher(): Promise<void> {
+  await apiFetch<void>("/api/auth/logout", { method: "POST" }, 10_000);
+}
+
+export async function updateProfile(input: TeacherUpdate): Promise<Teacher> {
+  const result = await apiFetch<AuthResponse>(
+    "/api/auth/profile",
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    20_000,
+  );
+  return result.teacher;
+}
+
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  await apiFetch<void>(
+    "/api/auth/password",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    },
+    20_000,
+  );
+}
+
+export async function getSessions(): Promise<AuthSession[]> {
+  return apiFetch<AuthSession[]>("/api/auth/sessions", {}, 10_000);
+}
+
+export async function revokeSession(sessionId: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/auth/sessions/${sessionId}`,
+    { method: "DELETE" },
+    10_000,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Saved question paper patterns
+// ---------------------------------------------------------------------------
+
+export async function getPatterns(): Promise<SavedPattern[]> {
+  return apiFetch<SavedPattern[]>("/api/patterns", {}, 10_000);
+}
+
+export async function createPattern(input: PatternInput): Promise<SavedPattern> {
+  return apiFetch<SavedPattern>(
+    "/api/patterns",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    15_000,
+  );
+}
+
+export async function updatePattern(
+  patternId: string,
+  input: PatternInput,
+): Promise<SavedPattern> {
+  return apiFetch<SavedPattern>(
+    `/api/patterns/${patternId}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    15_000,
+  );
+}
+
+export async function deletePattern(patternId: string): Promise<void> {
+  await apiFetch<void>(`/api/patterns/${patternId}`, { method: "DELETE" }, 10_000);
 }
 
 export async function getHealth(): Promise<HealthResponse> {
@@ -126,8 +337,14 @@ export async function createPaper(
   });
 }
 
-export async function getPapers(limit = 12): Promise<PaperSummary[]> {
-  return apiFetch<PaperSummary[]>(`/api/papers?limit=${limit}`, {}, 15_000);
+export async function getPapers(
+  limit = 12,
+  options: { q?: string; status?: string } = {},
+): Promise<PaperSummary[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (options.q?.trim()) params.set("q", options.q.trim());
+  if (options.status) params.set("status", options.status);
+  return apiFetch<PaperSummary[]>(`/api/papers?${params.toString()}`, {}, 15_000);
 }
 
 export async function getPaper(paperId: string): Promise<PaperDetail> {
@@ -192,6 +409,122 @@ export function questionPaperDocxDownloadUrl(paperId: string): string {
   return `${API_URL}/api/export/${paperId}/questions.docx`;
 }
 
+export function answerKeyDocxDownloadUrl(paperId: string): string {
+  return `${API_URL}/api/export/${paperId}/answers.docx`;
+}
+
+export async function duplicatePaper(paperId: string): Promise<PaperCreatedResponse> {
+  return apiFetch<PaperCreatedResponse>(
+    `/api/papers/${paperId}/duplicate`,
+    { method: "POST" },
+    30_000,
+  );
+}
+
+export async function deletePaper(paperId: string): Promise<void> {
+  await apiFetch<void>(`/api/papers/${paperId}`, { method: "DELETE" }, 15_000);
+}
+
+export async function getDocuments(limit = 100): Promise<DocumentResponse[]> {
+  return apiFetch<DocumentResponse[]>(
+    `/api/documents?limit=${limit}`,
+    {},
+    20_000,
+  );
+}
+
+export function syllabusDownloadUrl(documentId: string): string {
+  return `${API_URL}/api/syllabus/${documentId}/download`;
+}
+
+export async function deleteSyllabus(documentId: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/syllabus/${documentId}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+async function saveResponseAsFile(response: Response, fallbackName: string): Promise<void> {
+  if (!response.ok) {
+    let message = `Download failed (${response.status})`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === "string") message = body.detail;
+    } catch {
+      // Keep the status-based message.
+    }
+    throw new ApiError(message, response.status);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get("content-disposition") || "";
+  const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+  const filename = match ? decodeURIComponent(match[1]) : fallbackName;
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+export async function downloadSyllabusFile(documentId: string): Promise<void> {
+  const response = await fetch(`${API_URL}/api/syllabus/${documentId}/download`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  await saveResponseAsFile(response, "syllabus.pdf");
+}
+
+export type PaperDownloadKind = "question-pdf" | "question-docx" | "answer-pdf" | "answer-docx";
+
+const DOWNLOAD_PATHS: Record<PaperDownloadKind, (id: string) => string> = {
+  "question-pdf": (id) => `/api/export/${id}/questions`,
+  "question-docx": (id) => `/api/export/${id}/questions.docx`,
+  "answer-pdf": (id) => `/api/export/${id}/answers`,
+  "answer-docx": (id) => `/api/export/${id}/answers.docx`,
+};
+
+/**
+ * Download a generated document with the teacher's session cookie attached.
+ * Plain anchor navigation cannot send credentials cross-origin, so the file is
+ * fetched as a blob first and then saved with its Content-Disposition name.
+ */
+export async function downloadPaperFile(
+  paperId: string,
+  kind: PaperDownloadKind,
+): Promise<void> {
+  const url = `${API_URL}${DOWNLOAD_PATHS[kind](paperId)}`;
+  const response = await fetch(url, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    let message = `Download failed (${response.status})`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === "string") message = body.detail;
+    } catch {
+      // Keep the status-based message.
+    }
+    throw new ApiError(message, response.status);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get("content-disposition") || "";
+  const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+  const filename = match ? decodeURIComponent(match[1]) : `examforge-${kind}`;
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
 export function paperStreamUrl(paperId: string): string {
   return `${API_URL}/api/papers/${paperId}/stream`;
 }
@@ -210,4 +543,418 @@ export async function updateAnswerKey(
     },
     60_000,
   );
+}
+
+// ---------------------------------------------------------------------------
+// STUDY module
+// ---------------------------------------------------------------------------
+
+const STUDY_JSON = { "Content-Type": "application/json" };
+
+export async function getStudyDashboard(): Promise<StudyDashboard> {
+  return apiFetch<StudyDashboard>("/api/study/dashboard", {}, 30_000);
+}
+
+export async function getStudyProgress(): Promise<StudyProgress> {
+  return apiFetch<StudyProgress>("/api/study/progress", {}, 30_000);
+}
+
+export async function generateStudyPlan(input: StudyPlanInput): Promise<StudyPlan> {
+  return apiFetch<StudyPlan>(
+    "/api/study/plans/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    90_000,
+  );
+}
+
+export async function getStudyPlans(limit = 50): Promise<StudyPlanSummary[]> {
+  return apiFetch<StudyPlanSummary[]>(
+    `/api/study/plans?limit=${limit}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getStudyPlan(planId: string): Promise<StudyPlan> {
+  return apiFetch<StudyPlan>(`/api/study/plans/${planId}`, {}, 20_000);
+}
+
+export async function updateStudyPlan(
+  planId: string,
+  input: { title?: string; status?: "active" | "completed" | "archived" },
+): Promise<StudyPlan> {
+  return apiFetch<StudyPlan>(
+    `/api/study/plans/${planId}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify(input) },
+    20_000,
+  );
+}
+
+export async function updateStudyTask(
+  planId: string,
+  taskId: string,
+  input: {
+    status?: "pending" | "completed" | "skipped";
+    scheduled_date?: string;
+    target_minutes?: number;
+    notes?: string | null;
+  },
+): Promise<StudyPlan> {
+  return apiFetch<StudyPlan>(
+    `/api/study/plans/${planId}/tasks/${taskId}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify(input) },
+    20_000,
+  );
+}
+
+export async function deleteStudyPlan(planId: string): Promise<void> {
+  await apiFetch<void>(`/api/study/plans/${planId}`, { method: "DELETE" }, 15_000);
+}
+
+export async function downloadStudyPlanFile(
+  planId: string,
+  format: "pdf" | "docx",
+): Promise<void> {
+  await downloadStudyFile(
+    `/api/study/plans/${planId}/export/${format}`,
+    `study-plan.${format}`,
+  );
+}
+
+export async function generateMindMap(input: MindMapInput): Promise<MindMap> {
+  return apiFetch<MindMap>(
+    "/api/study/mind-maps/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    60_000,
+  );
+}
+
+export async function getMindMaps(limit = 50): Promise<MindMap[]> {
+  return apiFetch<MindMap[]>(`/api/study/mind-maps?limit=${limit}`, {}, 20_000);
+}
+
+export async function getMindMap(mapId: string): Promise<MindMap> {
+  return apiFetch<MindMap>(`/api/study/mind-maps/${mapId}`, {}, 20_000);
+}
+
+export async function updateMindMap(
+  mapId: string,
+  input: { title?: string; nodes?: MindMapNode[] },
+): Promise<MindMap> {
+  return apiFetch<MindMap>(
+    `/api/study/mind-maps/${mapId}`,
+    { method: "PUT", headers: STUDY_JSON, body: JSON.stringify(input) },
+    30_000,
+  );
+}
+
+export async function deleteMindMap(mapId: string): Promise<void> {
+  await apiFetch<void>(`/api/study/mind-maps/${mapId}`, { method: "DELETE" }, 15_000);
+}
+
+export async function downloadMindMapFile(mapId: string): Promise<void> {
+  await downloadStudyFile(
+    `/api/study/mind-maps/${mapId}/export`,
+    "mind-map.json",
+  );
+}
+
+export async function generateTimeAllocation(
+  input: TimeAllocationInput,
+): Promise<TimeAllocation> {
+  return apiFetch<TimeAllocation>(
+    "/api/study/time-allocations/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    60_000,
+  );
+}
+
+export async function getTimeAllocations(limit = 50): Promise<TimeAllocation[]> {
+  return apiFetch<TimeAllocation[]>(
+    `/api/study/time-allocations?limit=${limit}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getTimeAllocation(id: string): Promise<TimeAllocation> {
+  return apiFetch<TimeAllocation>(`/api/study/time-allocations/${id}`, {}, 20_000);
+}
+
+export async function updateTimeAllocation(
+  id: string,
+  input: {
+    title?: string;
+    allocations?: TimeAllocationItem[];
+    allow_overage?: boolean;
+  },
+): Promise<TimeAllocation> {
+  return apiFetch<TimeAllocation>(
+    `/api/study/time-allocations/${id}`,
+    { method: "PUT", headers: STUDY_JSON, body: JSON.stringify(input) },
+    30_000,
+  );
+}
+
+export async function deleteTimeAllocation(id: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/study/time-allocations/${id}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+export async function generateSchedule(
+  input: ScheduleInput,
+): Promise<StudySchedule> {
+  return apiFetch<StudySchedule>(
+    "/api/study/schedules/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    60_000,
+  );
+}
+
+export async function getSchedules(limit = 50): Promise<StudySchedule[]> {
+  return apiFetch<StudySchedule[]>(
+    `/api/study/schedules?limit=${limit}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getSchedule(id: string): Promise<StudySchedule> {
+  return apiFetch<StudySchedule>(`/api/study/schedules/${id}`, {}, 20_000);
+}
+
+export async function updateSchedule(
+  id: string,
+  input: {
+    title?: string;
+    daily_start?: string;
+    daily_end?: string;
+    sessions?: ScheduleSession[];
+  },
+): Promise<StudySchedule> {
+  return apiFetch<StudySchedule>(
+    `/api/study/schedules/${id}`,
+    { method: "PUT", headers: STUDY_JSON, body: JSON.stringify(input) },
+    30_000,
+  );
+}
+
+export async function updateScheduleSession(
+  scheduleId: string,
+  sessionId: string,
+  input: {
+    completed?: boolean;
+    date?: string;
+    start_time?: string;
+    end_time?: string;
+    notes?: string | null;
+  },
+): Promise<StudySchedule> {
+  return apiFetch<StudySchedule>(
+    `/api/study/schedules/${scheduleId}/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify(input) },
+    20_000,
+  );
+}
+
+export async function deleteSchedule(id: string): Promise<void> {
+  await apiFetch<void>(`/api/study/schedules/${id}`, { method: "DELETE" }, 15_000);
+}
+
+export async function generateRevisionPlan(
+  input: RevisionInput,
+): Promise<RevisionPlan> {
+  return apiFetch<RevisionPlan>(
+    "/api/study/revision-plans/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    60_000,
+  );
+}
+
+export async function getRevisionPlans(limit = 50): Promise<RevisionPlan[]> {
+  return apiFetch<RevisionPlan[]>(
+    `/api/study/revision-plans?limit=${limit}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getRevisionPlan(id: string): Promise<RevisionPlan> {
+  return apiFetch<RevisionPlan>(`/api/study/revision-plans/${id}`, {}, 20_000);
+}
+
+export async function updateRevisionItem(
+  planId: string,
+  itemId: string,
+  input: { completed?: boolean; revision_date?: string; notes?: string | null },
+): Promise<RevisionPlan> {
+  return apiFetch<RevisionPlan>(
+    `/api/study/revision-plans/${planId}/items/${encodeURIComponent(itemId)}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify(input) },
+    20_000,
+  );
+}
+
+export async function deleteRevisionPlan(id: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/study/revision-plans/${id}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+export async function generateNote(input: NoteInput): Promise<StudyNote> {
+  return apiFetch<StudyNote>(
+    "/api/study/notes/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    120_000,
+  );
+}
+
+export async function getNotes(limit = 50): Promise<StudyNote[]> {
+  return apiFetch<StudyNote[]>(`/api/study/notes?limit=${limit}`, {}, 20_000);
+}
+
+export async function getNote(noteId: string): Promise<StudyNote> {
+  return apiFetch<StudyNote>(`/api/study/notes/${noteId}`, {}, 20_000);
+}
+
+export async function updateNote(
+  noteId: string,
+  input: {
+    title?: string;
+    sections?: StudyNote["sections"];
+    source_excerpt?: string;
+  },
+): Promise<StudyNote> {
+  return apiFetch<StudyNote>(
+    `/api/study/notes/${noteId}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify(input) },
+    30_000,
+  );
+}
+
+export async function deleteNote(noteId: string): Promise<void> {
+  await apiFetch<void>(`/api/study/notes/${noteId}`, { method: "DELETE" }, 15_000);
+}
+
+export async function downloadNoteFile(
+  noteId: string,
+  format: "pdf" | "docx",
+): Promise<void> {
+  await downloadStudyFile(
+    `/api/study/notes/${noteId}/export/${format}`,
+    `study-note.${format}`,
+  );
+}
+
+export async function generateFlashcards(input: {
+  document_id: string;
+  title: string;
+  scope: StudyScope;
+  card_count: number;
+}): Promise<FlashcardDeck> {
+  return apiFetch<FlashcardDeck>(
+    "/api/study/flashcard-decks/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    90_000,
+  );
+}
+
+export async function getFlashcardDecks(limit = 50): Promise<FlashcardDeck[]> {
+  return apiFetch<FlashcardDeck[]>(
+    `/api/study/flashcard-decks?limit=${limit}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getFlashcardDeck(deckId: string): Promise<FlashcardDeck> {
+  return apiFetch<FlashcardDeck>(`/api/study/flashcard-decks/${deckId}`, {}, 20_000);
+}
+
+export async function updateFlashcardDeck(
+  deckId: string,
+  input: { title?: string; cards?: Flashcard[] },
+): Promise<FlashcardDeck> {
+  return apiFetch<FlashcardDeck>(
+    `/api/study/flashcard-decks/${deckId}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify(input) },
+    30_000,
+  );
+}
+
+export async function reviewFlashcard(
+  deckId: string,
+  cardId: string,
+  known: boolean,
+): Promise<FlashcardDeck> {
+  return apiFetch<FlashcardDeck>(
+    `/api/study/flashcard-decks/${deckId}/cards/${encodeURIComponent(cardId)}`,
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify({ known }) },
+    20_000,
+  );
+}
+
+export async function deleteFlashcardDeck(deckId: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/study/flashcard-decks/${deckId}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+export async function generateQuiz(input: {
+  document_id: string;
+  title: string;
+  scope: StudyScope;
+  question_count: number;
+}): Promise<PracticeQuiz> {
+  return apiFetch<PracticeQuiz>(
+    "/api/study/quizzes/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    90_000,
+  );
+}
+
+export async function getQuizzes(limit = 50): Promise<PracticeQuiz[]> {
+  return apiFetch<PracticeQuiz[]>(`/api/study/quizzes?limit=${limit}`, {}, 20_000);
+}
+
+export async function getQuiz(quizId: string): Promise<PracticeQuiz> {
+  return apiFetch<PracticeQuiz>(`/api/study/quizzes/${quizId}`, {}, 20_000);
+}
+
+export async function deleteQuiz(quizId: string): Promise<void> {
+  await apiFetch<void>(`/api/study/quizzes/${quizId}`, { method: "DELETE" }, 15_000);
+}
+
+export async function submitQuizAttempt(
+  quizId: string,
+  answers: Record<string, string>,
+): Promise<QuizAttempt> {
+  return apiFetch<QuizAttempt>(
+    `/api/study/quizzes/${quizId}/attempts`,
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify({ answers }) },
+    30_000,
+  );
+}
+
+export async function getQuizAttempts(quizId: string): Promise<QuizAttempt[]> {
+  return apiFetch<QuizAttempt[]>(
+    `/api/study/quizzes/${quizId}/attempts`,
+    {},
+    20_000,
+  );
+}
+
+async function downloadStudyFile(path: string, fallbackName: string): Promise<void> {
+  const response = await fetch(`${API_URL}${path}`, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  await saveResponseAsFile(response, fallbackName);
 }

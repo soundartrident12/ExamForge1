@@ -16,7 +16,7 @@ from ai_generator import (
     _validation_summary,
 )
 from config import Settings
-from generation_service import _unit_draft_questions
+from generation_service import _unit_draft_questions, numbering_plan
 from schemas import ExamPaperDraft, UnitGeneration, UnitTopics
 
 
@@ -67,33 +67,42 @@ def test_invalid_json_raises_value_error() -> None:
         _parse_json_payload("this is not json at all")
 
 
-def test_missing_required_field_raises_validation_error() -> None:
+def test_empty_unit_raises_validation_error() -> None:
     payload = _valid_unit_payload()
-    payload.pop("short_question")
-    with pytest.raises(ValidationError):
+    payload["mcqs"] = []
+    payload["short_questions"] = []
+    payload["essay_pairs"] = []
+    with pytest.raises(ValidationError, match="at least one question"):
         _parse_and_validate(json.dumps(payload), UnitGeneration)
 
 
-def test_single_essay_pair_is_accepted_and_extras_are_trimmed() -> None:
+def test_multiple_essay_pairs_are_accepted_for_flexible_patterns() -> None:
     payload = _valid_unit_payload()
     payload["essay_pairs"] = payload["essay_pairs"][:1]
     result = _parse_and_validate(json.dumps(payload), UnitGeneration)
     assert len(result.essay_pairs) == 1
 
-    # A model that still returns two pairs must not break the fixed pattern.
+    # Flexible patterns may ask for more than one either/or pair per unit.
     payload = _valid_unit_payload()
-    payload["essay_pairs"] = [payload["essay_pairs"][0], payload["essay_pairs"][0]]
+    payload["essay_pairs"] = [
+        payload["essay_pairs"][0],
+        payload["essay_pairs"][0],
+    ]
     result = _parse_and_validate(json.dumps(payload), UnitGeneration)
-    assert len(result.essay_pairs) == 1
+    assert len(result.essay_pairs) == 2
+    assert result.item_count == 3 + 1 + 2 * 2
 
 
 def test_complete_candidate_error_is_reported_not_nested_fragment() -> None:
     payload = _valid_unit_payload()
-    payload.pop("essay_pairs", None)
+    payload["mcqs"] = []
+    payload["short_questions"] = []
+    payload["essay_pairs"] = []
     payload.pop("essay_pair", None)
+    payload.pop("short_question", None)
     with pytest.raises(ValidationError) as info:
         _parse_and_validate(json.dumps(payload), UnitGeneration)
-    assert "essay pair" in str(info.value)
+    assert "at least one question" in str(info.value)
 
 
 def test_error_summary_extracts_validation_part_from_parser_exception() -> None:
@@ -110,14 +119,16 @@ def test_error_summary_extracts_validation_part_from_parser_exception() -> None:
 
 def test_validation_summary_omits_input_values() -> None:
     payload = _valid_unit_payload()
-    payload.pop("short_question")
+    payload["mcqs"] = []
+    payload["short_questions"] = []
+    payload["essay_pairs"] = []
     try:
         UnitGeneration.model_validate(payload)
     except ValidationError as exc:
         summary = _validation_summary(exc)
     else:  # pragma: no cover - guard
         raise AssertionError("expected validation to fail")
-    assert "short_question" in summary
+    assert "at least one question" in summary
     assert "input_value" not in summary
     assert "For further information" not in summary
 
@@ -341,13 +352,10 @@ def _mock_generation(unit_number: int) -> UnitGeneration:
 
 def test_legacy_five_unit_layout_still_totals_90_marks() -> None:
     units = [1, 2, 3, 4, 5]
+    plan, _ = numbering_plan(units)
     rows = []
     for unit in units:
-        rows.extend(
-            _unit_draft_questions(
-                _mock_generation(unit), unit, units, legacy=True
-            )
-        )
+        rows.extend(_unit_draft_questions(_mock_generation(unit), unit, plan))
     # One pair per unit: 3 MCQ + 1 short + 2 essay variants.
     assert len(rows) == 30
     assert sorted(q.question_number for q in rows if q.kind == "short") == list(
@@ -362,11 +370,10 @@ def test_legacy_five_unit_layout_still_totals_90_marks() -> None:
 
 def test_modern_selected_units_use_one_pair_and_dynamic_numbering() -> None:
     units = [1, 3]
+    plan, _ = numbering_plan(units)
     rows = []
     for unit in units:
-        rows.extend(
-            _unit_draft_questions(_mock_generation(unit), unit, units)
-        )
+        rows.extend(_unit_draft_questions(_mock_generation(unit), unit, plan))
     assert len(rows) == 12
     essay_numbers = sorted({q.question_number for q in rows if q.kind == "essay"})
     assert essay_numbers == [9, 10]

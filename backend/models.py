@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
     Boolean,
+    Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -14,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -27,12 +30,100 @@ class Base(DeclarativeBase):
     pass
 
 
+class Teacher(Base):
+    """A teacher account. Teachers own every document and paper they create."""
+
+    __tablename__ = "teachers"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Incremented on password reset / deactivation so older sessions stop working.
+    auth_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # Teacher-level defaults, editable from Settings.
+    default_institution_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    default_exam_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    default_duration: Mapped[str] = mapped_column(String(100), default="3 Hours", nullable=False)
+    default_difficulty: Mapped[str] = mapped_column(String(20), default="Balanced", nullable=False)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    sessions: Mapped[list[AuthSession]] = relationship(
+        back_populates="teacher", cascade="all, delete-orphan"
+    )
+    patterns: Mapped[list[QuestionPattern]] = relationship(
+        back_populates="teacher", cascade="all, delete-orphan"
+    )
+
+
+class AuthSession(Base):
+    """An opaque, revocable server-side login session.
+
+    Only a SHA-256 hash of the bearer token is stored, so a database leak does
+    not expose usable session credentials.
+    """
+
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    auth_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    user_agent: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    teacher: Mapped[Teacher] = relationship(back_populates="sessions")
+
+
+class QuestionPattern(Base):
+    """A reusable, teacher-owned question paper pattern."""
+
+    __tablename__ = "question_patterns"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    duration: Mapped[str] = mapped_column(String(100), default="3 Hours", nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(20), default="Balanced", nullable=False)
+    # [{unit_number, mcq_count, short_count, essay_pair_count}, ...]
+    per_unit: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    teacher: Mapped[Teacher] = relationship(back_populates="patterns")
+
+
 class Document(Base):
     """An uploaded syllabus/textbook PDF and its parsed metadata."""
 
     __tablename__ = "documents"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     # Files live on disk; the database stores only a storage-root-relative path.
     # ``stored_path`` is kept as a legacy mirror and is always relative too.
@@ -108,6 +199,12 @@ class QuestionPaper(Base):
     document_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    pattern_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("question_patterns.id", ondelete="SET NULL"), nullable=True
+    )
 
     subject_name: Mapped[str] = mapped_column(String(255), nullable=False)
     course_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
@@ -122,6 +219,9 @@ class QuestionPaper(Base):
     logo_data: Mapped[str | None] = mapped_column(Text, nullable=True)
     selected_units: Mapped[list[int]] = mapped_column(JSONB, default=list)
     selected_topics: Mapped[dict[str, list[str]]] = mapped_column(JSONB, default=dict)
+    # Snapshot of the pattern used for this paper, so later pattern edits or
+    # reuse never change an already-generated paper.
+    per_unit_pattern: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
 
     status: Mapped[str] = mapped_column(
         String(20), default="queued", nullable=False, index=True
@@ -273,3 +373,263 @@ class AnswerKey(Base):
     )
 
     question: Mapped[Question] = relationship(back_populates="answer")
+
+
+# ---------------------------------------------------------------------------
+# STUDY module — additive tables. EXAM tables above are unchanged.
+# ---------------------------------------------------------------------------
+
+
+class StudyPlan(Base):
+    """A teacher-owned, syllabus-derived study plan."""
+
+    __tablename__ = "study_plans"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    available_hours: Mapped[float] = mapped_column(Float, nullable=False)
+    daily_hours: Mapped[float] = mapped_column(Float, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False, index=True)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    generation_source: Mapped[str] = mapped_column(
+        String(30), default="study-engine", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    tasks: Mapped[list[StudyPlanTask]] = relationship(
+        back_populates="plan",
+        cascade="all, delete-orphan",
+        order_by=lambda: [StudyPlanTask.scheduled_date, StudyPlanTask.position],
+    )
+
+
+class StudyPlanTask(Base):
+    __tablename__ = "study_plan_tasks"
+    __table_args__ = (
+        Index("ix_study_plan_tasks_plan_date", "plan_id", "scheduled_date"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    plan_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("study_plans.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    unit_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    topic_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    subtopic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    scheduled_date: Mapped[date] = mapped_column(Date, nullable=False)
+    target_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    priority: Mapped[str] = mapped_column(String(10), default="Medium", nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), default="study", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    plan: Mapped[StudyPlan] = relationship(back_populates="tasks")
+
+
+class MindMap(Base):
+    __tablename__ = "mind_maps"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    nodes: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class StudyTimeAllocation(Base):
+    __tablename__ = "study_time_allocations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    total_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    days: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    allocations: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    warnings: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class StudySchedule(Base):
+    __tablename__ = "study_schedules"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("study_plans.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    days: Mapped[int] = mapped_column(Integer, nullable=False)
+    daily_start: Mapped[str] = mapped_column(String(5), default="09:00", nullable=False)
+    daily_end: Mapped[str] = mapped_column(String(5), default="18:00", nullable=False)
+    break_minutes: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    sessions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class RevisionPlan(Base):
+    __tablename__ = "revision_plans"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    items: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class StudyNote(Base):
+    __tablename__ = "study_notes"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    unit_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    topic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sections: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    source_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    generation_source: Mapped[str] = mapped_column(
+        String(30), default="study-engine", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class FlashcardDeck(Base):
+    __tablename__ = "flashcard_decks"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    cards: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    generation_source: Mapped[str] = mapped_column(
+        String(30), default="study-engine", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class PracticeQuiz(Base):
+    __tablename__ = "practice_quizzes"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    questions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    generation_source: Mapped[str] = mapped_column(
+        String(30), default="study-engine", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    attempts: Mapped[list[QuizAttempt]] = relationship(
+        back_populates="quiz",
+        cascade="all, delete-orphan",
+        order_by="QuizAttempt.submitted_at.desc()",
+    )
+
+
+class QuizAttempt(Base):
+    __tablename__ = "quiz_attempts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    quiz_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("practice_quizzes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    answers: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)
+    total: Mapped[int] = mapped_column(Integer, nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    quiz: Mapped[PracticeQuiz] = relationship(back_populates="attempts")

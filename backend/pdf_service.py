@@ -545,7 +545,12 @@ def _logo_image(
 
 
 def _header(
-    ctx: ExamContext, *, answer_key: bool = False, part_c_count: int | None = None
+    ctx: ExamContext,
+    *,
+    answer_key: bool = False,
+    part_c_count: int | None = None,
+    mcq_count: int | None = None,
+    short_count: int | None = None,
 ) -> list:
     styles = _styles()
     story: list = []
@@ -601,9 +606,11 @@ def _header(
         story.append(Paragraph("ANSWER KEY &nbsp;—&nbsp; FOR EXAMINER USE", styles["exam_title"]))
     unit_count = len(ctx.selected_units) or 5
     essay_count = part_c_count if part_c_count is not None else unit_count
+    mcqs = mcq_count if mcq_count is not None else 3 * unit_count
+    shorts = short_count if short_count is not None else unit_count
     instructions = (
-        f"<b>Instructions:</b> 1. Answer all parts. 2. Part A has {3 * unit_count} MCQs carrying 1 mark each. "
-        f"3. Part B has {unit_count} short-answer questions carrying 5 marks each. "
+        f"<b>Instructions:</b> 1. Answer all parts. 2. Part A has {mcqs} MCQs carrying 1 mark each. "
+        f"3. Part B has {shorts} short-answer questions carrying 5 marks each. "
         f"4. Part C has {essay_count} either/or essay questions carrying 10 marks each; choose one from each pair. "
         "5. Write answers clearly and legibly."
     )
@@ -819,7 +826,12 @@ def generate_question_paper_pdf(
     part_a = sorted([q for q in questions if q.part == "A"], key=lambda item: item.question_number)
     part_b = sorted([q for q in questions if q.part == "B"], key=lambda item: item.question_number)
     part_c_numbers = sorted({q.question_number for q in questions if q.part == "C"})
-    story = _header(ctx, part_c_count=len(part_c_numbers))
+    story = _header(
+        ctx,
+        part_c_count=len(part_c_numbers),
+        mcq_count=len(part_a),
+        short_count=len(part_b),
+    )
 
     story.extend(_part_heading("PART A — MULTIPLE CHOICE QUESTIONS", f"({len(part_a)} × 1 = {len(part_a)} Marks)"))
     for question in part_a:
@@ -882,7 +894,15 @@ def generate_answer_key_pdf(
 ) -> Path:
     styles = _styles()
     part_c_numbers = sorted({q.question_number for q in questions if q.part == "C"})
-    story = _header(ctx, answer_key=True, part_c_count=len(part_c_numbers))
+    part_a_count = len([q for q in questions if q.part == "A"])
+    part_b_count = len([q for q in questions if q.part == "B"])
+    story = _header(
+        ctx,
+        answer_key=True,
+        part_c_count=len(part_c_numbers),
+        mcq_count=part_a_count,
+        short_count=part_b_count,
+    )
     story.append(Spacer(1, 2 * mm))
     story.append(
         Paragraph(

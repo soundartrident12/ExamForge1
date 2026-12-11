@@ -20,15 +20,17 @@ import { ExamPaper } from "@/components/ExamPaper";
 import { GenerationProgress } from "@/components/GenerationProgress";
 import { QuestionEditDialog } from "@/components/QuestionEditDialog";
 import { useToast } from "@/components/ToastProvider";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import {
-  answerKeyDownloadUrl,
+  downloadPaperFile,
   getAnswerKey,
   getPaper,
-  questionPaperDocxDownloadUrl,
-  questionPaperDownloadUrl,
   paperStreamUrl,
   regenerateQuestion,
   retryPaper,
+  type PaperDownloadKind,
 } from "@/lib/api";
 import type {
   Answer,
@@ -42,19 +44,19 @@ import type {
 
 type Tab = "paper" | "answers";
 
-const statusStyles: Record<PaperStatus, string> = {
-  queued: "bg-stone-100 text-stone-700 ring-stone-200",
-  processing: "bg-amber-100 text-amber-800 ring-amber-200",
-  ready: "bg-emerald-100 text-emerald-800 ring-emerald-200",
-  failed: "bg-rose-100 text-rose-800 ring-rose-200",
-};
-
 const statusLabels: Record<PaperStatus, string> = {
   queued: "Queued",
   processing: "Generating",
   ready: "Ready",
   failed: "Failed",
 };
+
+function statusVariant(status: PaperStatus) {
+  if (status === "ready") return "default" as const;
+  if (status === "failed") return "destructive" as const;
+  if (status === "processing") return "outline" as const;
+  return "muted" as const;
+}
 
 function keyFor(question: { question_number: number; variant: string }): string {
   return `${question.question_number}${question.variant}`;
@@ -78,6 +80,24 @@ export function PaperWorkspace() {
   } | null>(null);
   const [unitFilter, setUnitFilter] = useState<string>("all");
   const [partFilter, setPartFilter] = useState<string>("all");
+  const [downloading, setDownloading] = useState<string | null>(null);
+
+  async function handleDownload(kind: PaperDownloadKind) {
+    if (downloading) return;
+    setDownloading(kind);
+    try {
+      await downloadPaperFile(paperId, kind);
+    } catch (downloadError) {
+      pushToast(
+        downloadError instanceof Error
+          ? downloadError.message
+          : "Could not download the file.",
+        "error",
+      );
+    } finally {
+      setDownloading(null);
+    }
+  }
 
   const loadFull = useCallback(async () => {
     const detail = await getPaper(paperId);
@@ -143,7 +163,9 @@ export function PaperWorkspace() {
   useEffect(() => {
     const currentStatus = paperStatus;
     if (!currentStatus || currentStatus === "ready" || currentStatus === "failed") return;
-    const source = new EventSource(paperStreamUrl(paperId));
+    const source = new EventSource(paperStreamUrl(paperId), {
+      withCredentials: true,
+    });
     const onUnitStarted = (event: MessageEvent<string>) => {
       const data = JSON.parse(event.data) as { unit_number?: number; message?: string };
       setPaper((current) => current ? {
@@ -329,52 +351,43 @@ export function PaperWorkspace() {
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-5xl px-4 py-10 sm:px-6 lg:px-8">
-        <div className="paper-sheet flex min-h-[420px] flex-col items-center justify-center rounded-2xl p-8 text-center">
-          <span className="grid h-14 w-14 place-items-center rounded-2xl bg-orange-100 text-ember">
-            <Loader2 className="h-7 w-7 animate-spin" />
-          </span>
-          <h1 className="mt-4 font-serif text-2xl font-bold text-stone-900">
-            Opening your examination paper
-          </h1>
-          <p className="mt-2 text-sm text-stone-500">
-            Fetching saved questions and generation status…
-          </p>
-        </div>
-      </div>
+      <Card className="flex min-h-[420px] flex-col items-center justify-center p-8 text-center">
+        <span className="grid size-12 place-items-center rounded-lg bg-muted text-muted-foreground">
+          <Loader2 className="size-6 animate-spin" />
+        </span>
+        <h1 className="mt-4 text-xl font-semibold tracking-tight text-foreground">
+          Opening your examination paper
+        </h1>
+        <p className="mt-2 text-sm text-muted-foreground">
+          Fetching saved questions and generation status…
+        </p>
+      </Card>
     );
   }
 
   if (error || !paper) {
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 py-12 sm:px-6 lg:px-8">
-        <div className="rounded-2xl border border-rose-200 bg-rose-50 p-6 text-rose-900 shadow-sm">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
-            <div>
-              <h1 className="font-serif text-xl font-bold">Could not open this paper</h1>
-              <p className="mt-1 text-sm leading-6">
-                {error || "The paper could not be found."}
-              </p>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => window.location.reload()}
-                  className="rounded-lg bg-rose-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-800"
-                >
-                  Try again
-                </button>
-                <Link
-                  href="/"
-                  className="rounded-lg border border-rose-300 bg-white px-3.5 py-2 text-xs font-semibold text-rose-900 hover:bg-rose-100"
-                >
-                  Back to dashboard
-                </Link>
-              </div>
+      <Card className="mx-auto w-full max-w-3xl border-destructive/20 p-6">
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="mt-0.5 size-5 shrink-0 text-destructive" />
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">
+              Could not open this paper
+            </h1>
+            <p className="mt-1 text-sm leading-6 text-muted-foreground">
+              {error || "The paper could not be found."}
+            </p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Button type="button" onClick={() => window.location.reload()}>
+                Try again
+              </Button>
+              <Button asChild variant="outline">
+                <Link href="/dashboard">Back to dashboard</Link>
+              </Button>
             </div>
           </div>
         </div>
-      </div>
+      </Card>
     );
   }
 
@@ -398,149 +411,141 @@ export function PaperWorkspace() {
       }
     : null;
 
+  const downloads: { kind: PaperDownloadKind; label: string; variant: "default" | "outline" | "secondary" }[] = [
+    { kind: "question-pdf", label: "Question paper · PDF", variant: "default" },
+    { kind: "question-docx", label: "Question paper · Word", variant: "outline" },
+    { kind: "answer-pdf", label: "Answer key · PDF", variant: "secondary" },
+    { kind: "answer-docx", label: "Answer key · Word", variant: "outline" },
+  ];
+
   return (
-    <div className="mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
+    <div className="w-full">
       <div className="no-print">
         <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 transition hover:text-stone-900"
+          href="/papers"
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition hover:text-foreground"
         >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Back to dashboard
+          <ArrowLeft className="size-3.5" />
+          All question papers
         </Link>
 
-        <div className="mt-3 flex flex-wrap items-start justify-between gap-4">
-          <div>
+        <div className="mt-3 flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ring-1 ${statusStyles[paper.status]}`}
-              >
+              <Badge variant={statusVariant(paper.status)}>
                 {paper.status === "processing" || paper.status === "queued" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Loader2 className="size-3 animate-spin" />
                 ) : null}
                 {statusLabels[paper.status]}
-              </span>
-              <span className="text-[11px] text-stone-400">
+              </Badge>
+              <span className="text-[11px] text-muted-foreground">
                 {paper.model_name || "AI generation"}
               </span>
             </div>
-            <h1 className="mt-2 font-serif text-2xl font-bold tracking-tight text-stone-950 sm:text-3xl">
+            <h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
               {paper.subject_name}
             </h1>
-            <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-stone-500">
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span>
                 {paper.course_code ? `${paper.course_code} · ` : ""}
                 {paper.exam_title}
               </span>
               {paper.exam_date ? (
                 <span className="inline-flex items-center gap-1">
-                  <CalendarDays className="h-3 w-3" />
+                  <CalendarDays className="size-3" />
                   {paper.exam_date}
                 </span>
               ) : null}
               <span>{paper.duration}</span>
-              <span className="rounded-full bg-stone-100 px-2 py-0.5 font-semibold text-stone-600 ring-1 ring-stone-200">
-                {paper.difficulty} difficulty
-              </span>
-            </p>
+              <Badge variant="muted">{paper.difficulty} difficulty</Badge>
+            </div>
           </div>
 
           {isReady ? (
-            <div className="flex flex-wrap gap-2">
-              <a
-                href={questionPaperDownloadUrl(paper.id)}
-                className="inline-flex items-center gap-2 rounded-lg bg-stone-900 px-3.5 py-2.5 text-xs font-semibold text-amber-50 shadow-sm transition hover:bg-stone-800"
-              >
-                <Download className="h-4 w-4" />
-                Download Question Paper (PDF)
-              </a>
-              <a
-                href={questionPaperDocxDownloadUrl(paper.id)}
-                className="inline-flex items-center gap-2 rounded-lg border border-sky-300 bg-sky-50 px-3.5 py-2.5 text-xs font-semibold text-sky-900 shadow-sm transition hover:border-sky-400 hover:bg-sky-100"
-              >
-                <Download className="h-4 w-4" />
-                Download Word (.docx)
-              </a>
-              <a
-                href={answerKeyDownloadUrl(paper.id)}
-                className="inline-flex items-center gap-2 rounded-lg border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-stone-800 shadow-sm transition hover:border-stone-400 hover:bg-stone-50"
-              >
-                <Download className="h-4 w-4" />
-                Download Answer Key (PDF)
-              </a>
+            <div className="grid shrink-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+              {downloads.map((item) => (
+                <Button
+                  key={item.kind}
+                  type="button"
+                  variant={item.variant}
+                  size="sm"
+                  onClick={() => void handleDownload(item.kind)}
+                  disabled={Boolean(downloading)}
+                  className="justify-start sm:justify-center"
+                >
+                  {downloading === item.kind ? (
+                    <Loader2 className="animate-spin" />
+                  ) : (
+                    <Download />
+                  )}
+                  {item.label}
+                </Button>
+              ))}
             </div>
           ) : null}
         </div>
       </div>
 
       {notReady ? (
-        <div className="mt-8">
+        <div className="mt-6">
           <GenerationProgress paper={paper} />
         </div>
       ) : null}
 
       {paper.status === "failed" ? (
-        <div className="mt-8 space-y-4">
+        <div className="mt-6 space-y-4">
           <GenerationProgress paper={paper} />
           <div className="mx-auto flex max-w-3xl flex-wrap justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => void handleRetry()}
-              disabled={retrying}
-              className="inline-flex items-center gap-2 rounded-lg bg-stone-900 px-4 py-2.5 text-xs font-semibold text-amber-50 transition hover:bg-stone-800 disabled:opacity-60"
-            >
-              <RotateCcw className={`h-4 w-4 ${retrying ? "animate-spin" : ""}`} />
+            <Button type="button" onClick={() => void handleRetry()} disabled={retrying}>
+              <RotateCcw className={retrying ? "animate-spin" : undefined} />
               {retrying ? "Retrying failed units…" : "Retry failed units"}
-            </button>
-            <Link
-              href="/"
-              className="inline-flex items-center gap-2 rounded-lg border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 transition hover:bg-stone-50"
-            >
-              Back to dashboard
-            </Link>
+            </Button>
+            <Button asChild variant="outline">
+              <Link href="/dashboard">Back to dashboard</Link>
+            </Button>
           </div>
         </div>
       ) : null}
 
       {isReady || hasLivePreview ? (
         <>
-          <div className="no-print mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-stone-300">
+          <div className="no-print mt-6 flex flex-wrap items-center justify-between gap-3 border-b border-border">
             <div className="flex gap-1">
               <button
                 type="button"
                 onClick={() => setTab("paper")}
-                className={`inline-flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-semibold transition ${
+                className={`inline-flex items-center gap-2 border-b-2 px-3 py-3 text-sm font-medium transition sm:px-4 ${
                   tab === "paper"
-                    ? "border-ember text-ember"
-                    : "border-transparent text-stone-500 hover:text-stone-900"
+                    ? "border-foreground text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <FileText className="h-4 w-4" />
-                Question Paper
+                <FileText className="size-4" />
+                Question paper
               </button>
               <button
                 type="button"
                 onClick={() => setTab("answers")}
-                className={`inline-flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-semibold transition ${
+                className={`inline-flex items-center gap-2 border-b-2 px-3 py-3 text-sm font-medium transition sm:px-4 ${
                   tab === "answers"
-                    ? "border-ember text-ember"
-                    : "border-transparent text-stone-500 hover:text-stone-900"
+                    ? "border-foreground text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <BookOpenCheck className="h-4 w-4" />
-                Answer Key
+                <BookOpenCheck className="size-4" />
+                Answer key
               </button>
             </div>
-            <p className="hidden items-center gap-1.5 text-[11px] text-stone-400 sm:flex">
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+            <p className="hidden items-center gap-1.5 text-[11px] text-muted-foreground sm:flex">
+              <CheckCircle2 className="size-3.5" />
               Individual questions can be regenerated
             </p>
           </div>
           <div className="no-print mt-4 flex flex-wrap items-center gap-2">
-            <label className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+            <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
               Unit
               <select
-                className="ml-2 rounded-md border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/20"
                 value={unitFilter}
                 onChange={(event) => setUnitFilter(event.target.value)}
               >
@@ -550,10 +555,10 @@ export function PaperWorkspace() {
                 ))}
               </select>
             </label>
-            <label className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+            <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
               Part
               <select
-                className="ml-2 rounded-md border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/20"
                 value={partFilter}
                 onChange={(event) => setPartFilter(event.target.value)}
               >
@@ -565,7 +570,7 @@ export function PaperWorkspace() {
             </label>
           </div>
 
-          <div className="mt-6">
+          <div className="mt-5">
             {tab === "paper" ? (
               <ExamPaper
                 paper={visiblePaper}
@@ -582,13 +587,15 @@ export function PaperWorkspace() {
                 onEdit={handleEditFromKey}
               />
             ) : (
-              <div className="paper-sheet mx-auto flex min-h-[340px] w-full max-w-4xl flex-col items-center justify-center rounded-sm p-8 text-center">
+              <Card className="flex min-h-[340px] flex-col items-center justify-center p-8 text-center">
                 {answerKeyError ? (
                   <>
-                    <AlertTriangle className="h-7 w-7 text-rose-500" />
-                    <p className="mt-3 text-sm text-rose-800">{answerKeyError}</p>
-                    <button
+                    <AlertTriangle className="size-7 text-destructive" />
+                    <p className="mt-3 text-sm text-destructive">{answerKeyError}</p>
+                    <Button
                       type="button"
+                      variant="outline"
+                      className="mt-4"
                       onClick={() => {
                         setAnswerKeyError(null);
                         void getAnswerKey(paperId)
@@ -601,18 +608,18 @@ export function PaperWorkspace() {
                             ),
                           );
                       }}
-                      className="mt-4 inline-flex items-center gap-2 rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-semibold text-amber-50"
                     >
-                      <RefreshCw className="h-3.5 w-3.5" /> Retry
-                    </button>
+                      <RefreshCw />
+                      Retry
+                    </Button>
                   </>
                 ) : (
                   <>
-                    <Loader2 className="h-7 w-7 animate-spin text-ember" />
-                    <p className="mt-3 text-sm text-stone-500">Loading answer key…</p>
+                    <Loader2 className="size-6 animate-spin text-muted-foreground" />
+                    <p className="mt-3 text-sm text-muted-foreground">Loading answer key…</p>
                   </>
                 )}
-              </div>
+              </Card>
             )}
           </div>
         </>

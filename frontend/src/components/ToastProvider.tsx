@@ -32,9 +32,9 @@ const iconMap = {
 };
 
 const toneMap = {
-  success: "border-emerald-200 bg-emerald-50 text-emerald-950",
-  error: "border-rose-200 bg-rose-50 text-rose-950",
-  info: "border-sky-200 bg-sky-50 text-sky-950",
+  success: "border-border bg-background text-foreground",
+  error: "border-destructive/25 bg-background text-destructive",
+  info: "border-border bg-background text-foreground",
 };
 
 function ToastCard({ item, dismiss }: { item: ToastItem; dismiss: () => void }) {
@@ -47,7 +47,7 @@ function ToastCard({ item, dismiss }: { item: ToastItem; dismiss: () => void }) 
   return (
     <div
       role="status"
-      className={`pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-xl border px-4 py-3 shadow-lg shadow-stone-900/10 ${toneMap[item.kind]}`}
+      className={`pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-lg border px-4 py-3 shadow-lg shadow-black/5 ${toneMap[item.kind]}`}
     >
       <Icon className="mt-0.5 h-5 w-5 shrink-0" aria-hidden />
       <p className="flex-1 text-sm leading-6">{item.message}</p>

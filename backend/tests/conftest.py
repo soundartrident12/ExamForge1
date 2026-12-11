@@ -34,6 +34,29 @@ def sample_pdf_path() -> Path:
     return create_sample_syllabus(TEST_ARTIFACTS / "sample_syllabus.pdf")
 
 
+TEST_TEACHER_EMAIL = "pytest.teacher@example.com"
+TEST_TEACHER_PASSWORD = "pytest-password-123"
+
+
+def _authenticate(test_client) -> None:
+    """Sign the test client in, registering the teacher on first use."""
+    credentials = {
+        "email": TEST_TEACHER_EMAIL,
+        "password": TEST_TEACHER_PASSWORD,
+    }
+    response = test_client.post("/api/auth/login", json=credentials)
+    if response.status_code == 200:
+        return
+    response = test_client.post(
+        "/api/auth/register",
+        json={**credentials, "full_name": "Pytest Teacher"},
+    )
+    assert response.status_code in (201, 409), response.text
+    if response.status_code == 409:
+        response = test_client.post("/api/auth/login", json=credentials)
+        assert response.status_code == 200, response.text
+
+
 @pytest.fixture()
 def client(sample_pdf_path: Path):
     from fastapi.testclient import TestClient
@@ -41,4 +64,5 @@ def client(sample_pdf_path: Path):
     import main
 
     with TestClient(main.app) as test_client:
+        _authenticate(test_client)
         yield test_client

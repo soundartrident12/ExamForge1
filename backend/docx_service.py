@@ -15,6 +15,7 @@ from pathlib import Path
 from docx import Document as WordDocument
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, RGBColor
 
@@ -242,3 +243,207 @@ def build_question_paper_docx(
 def safe_docx_filename(subject: str, paper_id: uuid.UUID) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "_", subject).strip("_")[:60] or "exam"
     return f"{slug}_QuestionPaper_{str(paper_id)[:8]}.docx"
+
+
+# ---------------------------------------------------------------------------
+# Answer key / marking scheme (.docx)
+# ---------------------------------------------------------------------------
+
+
+def _add_page_number_footer(document: WordDocument, label: str) -> None:
+    """Add an editable footer with a live PAGE field (supported by Word)."""
+    section = document.sections[0]
+    footer = section.footer
+    paragraph = footer.paragraphs[0]
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    prefix = paragraph.add_run(f"{label}  ·  Page ")
+    prefix.font.size = Pt(8)
+    prefix.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+
+    run = paragraph.add_run()
+    run.font.size = Pt(8)
+    run.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+    begin = OxmlElement("w:fldChar")
+    begin.set(qn("w:fldCharType"), "begin")
+    instruction = OxmlElement("w:instrText")
+    instruction.set(qn("xml:space"), "preserve")
+    instruction.text = "PAGE"
+    end = OxmlElement("w:fldChar")
+    end.set(qn("w:fldCharType"), "end")
+    run._r.append(begin)
+    run._r.append(instruction)
+    run._r.append(end)
+
+
+def _answer_heading(document: WordDocument, label: str, question: Question) -> None:
+    paragraph = document.add_paragraph()
+    paragraph.paragraph_format.space_before = Pt(8)
+    paragraph.paragraph_format.space_after = Pt(2)
+    paragraph.paragraph_format.keep_with_next = True
+    run = paragraph.add_run(f"{label} ")
+    run.bold = True
+    run.font.size = Pt(11)
+    paragraph.add_run(question.text)
+    marks = paragraph.add_run(f"  [{question.marks}]")
+    marks.bold = True
+    _add_tag(paragraph, question)
+
+
+def _labelled_points(document: WordDocument, heading: str, points: list[str]) -> None:
+    if not points:
+        return
+    paragraph = document.add_paragraph()
+    paragraph.paragraph_format.space_before = Pt(2)
+    paragraph.paragraph_format.space_after = Pt(1)
+    paragraph.paragraph_format.keep_with_next = True
+    run = paragraph.add_run(heading)
+    run.bold = True
+    run.font.size = Pt(9.5)
+    for point in points:
+        item = document.add_paragraph(point, style="List Bullet")
+        item.paragraph_format.space_after = Pt(0)
+        for run in item.runs:
+            run.font.size = Pt(9.5)
+
+
+def build_answer_key_docx(
+    paper: QuestionPaper,
+    questions: list[Question],
+    output_path: str | Path,
+) -> Path:
+    """Write an editable answer key with both alternatives in every pair."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    document = WordDocument()
+    _set_base_styles(document)
+    _add_logo(document, paper.logo_data)
+
+    _add_centered(
+        document, (paper.institution_name or "").upper(), size=15, bold=True
+    )
+    _add_centered(document, paper.exam_title or "Examination", size=13, bold=True)
+    subject_line = paper.subject_name
+    if paper.course_code:
+        subject_line += f"  |  Course Code: {paper.course_code}"
+    _add_centered(document, subject_line, size=11)
+    _add_centered(
+        document, "ANSWER KEY & MARKING SCHEME", size=12, bold=True
+    )
+
+    document.add_paragraph()
+    _metadata_table(document, paper)
+    note = document.add_paragraph()
+    note.paragraph_format.space_before = Pt(6)
+    note_run = note.add_run(
+        "This answer key is generated from the saved question data. It is a draft "
+        "for faculty review; verify all content before distribution."
+    )
+    note_run.italic = True
+    note_run.font.size = Pt(9)
+    note_run.font.color.rgb = _TAG_COLOUR
+
+    ordered = _ordered_questions(questions)
+    mcqs = [item for item in ordered if item.part == "A"]
+    shorts = [item for item in ordered if item.part == "B"]
+    essay_numbers = sorted({item.question_number for item in ordered if item.part == "C"})
+
+    _part_heading(
+        document,
+        "PART A — MCQ ANSWERS",
+        f"({len(mcqs)} × 1 = {len(mcqs)} Marks)",
+    )
+    table = document.add_table(rows=1, cols=4)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    headers = ("Q.No", "Correct Option", "Correct Answer", "Explanation")
+    for index, label in enumerate(headers):
+        cell = table.rows[0].cells[index]
+        cell.text = label
+        cell.paragraphs[0].runs[0].bold = True
+        cell.paragraphs[0].runs[0].font.size = Pt(9)
+        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for question in mcqs:
+        answer = question.answer
+        correct = answer.correct_option if answer else None
+        correct_text = ""
+        if question.options and correct in ("A", "B", "C", "D"):
+            correct_text = question.options["ABCD".index(correct)]
+        row = table.add_row().cells
+        values = (
+            f"Q{question.question_number}",
+            correct or "—",
+            correct_text,
+            (answer.explanation if answer else None) or "",
+        )
+        for index, value in enumerate(values):
+            row[index].text = str(value)
+            for run in row[index].paragraphs[0].runs:
+                run.font.size = Pt(9)
+
+    _part_heading(
+        document,
+        "PART B — SHORT ANSWER KEY",
+        f"({len(shorts)} × 5 = {len(shorts) * 5} Marks)",
+    )
+    for question in shorts:
+        answer = question.answer
+        _answer_heading(document, f"Q{question.question_number}.", question)
+        _labelled_points(
+            document,
+            "Key points:",
+            list(answer.key_points or []) if answer else [],
+        )
+        _labelled_points(
+            document,
+            "Marking rubric:",
+            list(answer.rubric or []) if answer else [],
+        )
+        if answer and answer.answer_text:
+            body = document.add_paragraph(answer.answer_text)
+            for run in body.runs:
+                run.font.size = Pt(9.5)
+
+    _part_heading(
+        document,
+        "PART C — ESSAY ANSWER OUTLINES (BOTH ALTERNATIVES)",
+        f"({len(essay_numbers)} × 10 = {len(essay_numbers) * 10} Marks)",
+    )
+    for number in essay_numbers:
+        pair = [item for item in ordered if item.question_number == number]
+        for index, question in enumerate(pair):
+            if index == 1:
+                or_paragraph = document.add_paragraph()
+                or_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                or_paragraph.add_run("OR").bold = True
+            answer = question.answer
+            _answer_heading(
+                document, f"Q{number} ({question.variant}).", question
+            )
+            _labelled_points(
+                document,
+                "Answer outline:",
+                list(answer.key_points or []) if answer else [],
+            )
+            _labelled_points(
+                document,
+                "Marking scheme:",
+                list(answer.rubric or []) if answer else [],
+            )
+        document.add_paragraph()
+
+    end = document.add_paragraph()
+    end.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    end.paragraph_format.space_before = Pt(12)
+    end_run = end.add_run("— END OF ANSWER KEY —")
+    end_run.italic = True
+    end_run.font.size = Pt(9)
+    end_run.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+
+    _add_page_number_footer(
+        document,
+        f"Answer Key — {paper.subject_name}",
+    )
+
+    document.save(str(path))
+    return path

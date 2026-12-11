@@ -166,13 +166,20 @@ class UnitTopics(BaseModel):
 
 
 class UnitGeneration(BaseModel):
-    """Validated LLM output for one unit (3 MCQs + short + one either/or pair)."""
+    """Validated LLM output for one unit.
+
+    The number of MCQs, short-answer questions and either/or pairs is driven by
+    the teacher's pattern. Legacy fields (``short_question`` and ``essay_pair``)
+    are accepted and normalised into the list fields so older providers keep
+    working.
+    """
 
     unit_title: str = Field(default="", max_length=255)
-    mcqs: list[OptionMCQ] = Field(min_length=3, max_length=3)
-    short_question: ShortQuestionItem
+    mcqs: list[OptionMCQ] = Field(default_factory=list, max_length=20)
+    short_questions: list[ShortQuestionItem] = Field(default_factory=list, max_length=10)
+    essay_pairs: list[EssayPairItem] = Field(default_factory=list, max_length=5)
+    short_question: ShortQuestionItem | None = None
     essay_pair: EssayPairItem | None = None
-    essay_pairs: list[EssayPairItem] = Field(default_factory=list, max_length=2)
 
     @field_validator("unit_title")
     @classmethod
@@ -180,23 +187,76 @@ class UnitGeneration(BaseModel):
         return _clean_text(value)[:255]
 
     @model_validator(mode="after")
-    def _unique_mcqs(self) -> UnitGeneration:
+    def _normalise_lists(self) -> UnitGeneration:
+        if self.short_question is not None and not self.short_questions:
+            self.short_questions = [self.short_question]
+        if self.essay_pair is not None and not self.essay_pairs:
+            self.essay_pairs = [self.essay_pair]
         stems = [item.question.casefold() for item in self.mcqs]
         if len(set(stems)) != len(stems):
-            raise ValueError("The three MCQs in a unit must be distinct")
-        if not self.essay_pairs and self.essay_pair is not None:
-            self.essay_pairs = [self.essay_pair]
-        if not self.essay_pairs:
-            raise ValueError("Each generated unit must contain one either/or essay pair")
-        # Exactly one either/or pair is used per unit. If a model still returns
-        # extra pairs, keep the first one so the paper pattern stays fixed.
-        self.essay_pairs = self.essay_pairs[:1]
-        self.essay_pair = self.essay_pairs[0]
+            raise ValueError("The MCQs in a unit must be distinct")
+        if not self.mcqs and not self.short_questions and not self.essay_pairs:
+            raise ValueError("A generated unit must contain at least one question")
         return self
 
     @property
     def item_count(self) -> int:
-        return 5
+        return len(self.mcqs) + len(self.short_questions) + len(self.essay_pairs) * 2
+
+
+class UnitPatternCounts(BaseModel):
+    """Per-unit counts for one exam pattern."""
+
+    unit_number: int = Field(ge=1, le=5)
+    mcq_count: int = Field(default=3, ge=0, le=20)
+    short_count: int = Field(default=1, ge=0, le=10)
+    essay_pair_count: int = Field(default=1, ge=0, le=5)
+
+    @property
+    def total_marks(self) -> int:
+        return (
+            self.mcq_count * 1
+            + self.short_count * 5
+            + self.essay_pair_count * 10
+        )
+
+    @property
+    def row_count(self) -> int:
+        return self.mcq_count + self.short_count + self.essay_pair_count * 2
+
+
+class PatternDefinition(BaseModel):
+    """A complete, validated exam blueprint."""
+
+    name: str | None = Field(default=None, max_length=120)
+    duration: str | None = Field(default=None, max_length=100)
+    difficulty: Difficulty | None = None
+    per_unit: list[UnitPatternCounts] = Field(min_length=1, max_length=5)
+
+    @model_validator(mode="after")
+    def _validate_pattern(self) -> PatternDefinition:
+        units = [item.unit_number for item in self.per_unit]
+        if len(units) != len(set(units)):
+            raise ValueError("Each unit may appear only once in a pattern")
+        if not any(item.row_count for item in self.per_unit):
+            raise ValueError("A pattern must contain at least one question")
+        return self
+
+    def counts_for(self, unit_number: int) -> UnitPatternCounts:
+        for item in self.per_unit:
+            if item.unit_number == unit_number:
+                return item
+        return UnitPatternCounts(unit_number=unit_number, mcq_count=0, short_count=0, essay_pair_count=0)
+
+    @property
+    def total_marks(self) -> int:
+        return sum(item.total_marks for item in self.per_unit)
+
+
+def default_pattern(units: list[int]) -> PatternDefinition:
+    return PatternDefinition(
+        per_unit=[UnitPatternCounts(unit_number=unit) for unit in units]
+    )
 
 
 class ChunkAssignment(BaseModel):
@@ -275,46 +335,77 @@ class DraftQuestion(BaseModel):
 class ExamPaperDraft(BaseModel):
     questions: list[DraftQuestion]
     selected_units: list[int] | None = None
+    per_unit_pattern: list[UnitPatternCounts] | None = None
 
     @model_validator(mode="after")
     def _strict_pattern(self) -> ExamPaperDraft:
-        if self.selected_units is not None:
-            units = sorted(set(self.selected_units))
-            if not units:
-                raise ValueError("At least one unit must be selected")
-            expected: dict[tuple[int, str], tuple[str, str, int, int]] = {}
-            question_number = 1
-            for index, unit in enumerate(units):
-                for _ in range(3):
-                    expected[(question_number, "")] = ("A", "mcq", unit, 1)
-                    question_number += 1
-            for unit in units:
+        units = sorted(set(self.selected_units)) if self.selected_units is not None else None
+        pattern: PatternDefinition | None = None
+        if self.per_unit_pattern:
+            pattern = PatternDefinition(per_unit=self.per_unit_pattern)
+            if units is None:
+                units = sorted(item.unit_number for item in self.per_unit_pattern)
+            else:
+                available = {item.unit_number for item in self.per_unit_pattern}
+                if not set(units).issubset(available):
+                    raise ValueError("The pattern does not cover every selected unit")
+        elif units is not None:
+            pattern = default_pattern(units)
+
+        if units is None:
+            return self._validate_legacy_layout()
+
+        assert pattern is not None
+        expected: dict[tuple[int, str], tuple[str, str, int, int]] = {}
+        question_number = 1
+        for unit in units:
+            counts = pattern.counts_for(unit)
+            for _ in range(counts.mcq_count):
+                expected[(question_number, "")] = ("A", "mcq", unit, 1)
+                question_number += 1
+        for unit in units:
+            counts = pattern.counts_for(unit)
+            for _ in range(counts.short_count):
                 expected[(question_number, "")] = ("B", "short", unit, 5)
                 question_number += 1
-            for unit in units:
-                # Exactly one 10-mark either/or pair per selected unit. Both
-                # alternatives share one question number (e.g. 21a / 21b).
+        for unit in units:
+            counts = pattern.counts_for(unit)
+            for _ in range(counts.essay_pair_count):
+                # Both alternatives share one numbered question; marks count once.
                 expected[(question_number, "a")] = ("C", "essay", unit, 10)
                 expected[(question_number, "b")] = ("C", "essay", unit, 10)
                 question_number += 1
-            actual = {(q.question_number, q.variant): q for q in self.questions}
-            if set(actual) != set(expected):
-                raise ValueError("Paper does not match the selected-unit question pattern")
-            for key, (part, kind, unit, marks) in expected.items():
-                question = actual[key]
-                if (question.part, question.kind, question.unit_number, question.marks) != (
-                    part, kind, unit, marks
-                ):
-                    raise ValueError(f"Invalid slot metadata for Q{key[0]}{key[1]}")
-            total = sum(
-                next(q.marks for q in self.questions if q.question_number == number)
-                for number in sorted({q.question_number for q in self.questions})
-            )
-            expected_total = 18 * len(units)
-            if total != expected_total:
-                raise ValueError(f"Paper must total {expected_total} marks, got {total}")
-            return self
 
+        actual = {(q.question_number, q.variant): q for q in self.questions}
+        if len(actual) != len(self.questions):
+            raise ValueError("Duplicate question slots detected")
+        if set(actual) != set(expected):
+            missing = sorted(set(expected) - set(actual))
+            extra = sorted(set(actual) - set(expected))
+            raise ValueError(
+                "Paper does not match the selected-unit question pattern. "
+                f"Missing={missing[:6]}, extra={extra[:6]}"
+            )
+        for key, (part, kind, unit, marks) in expected.items():
+            question = actual[key]
+            if (question.part, question.kind, question.unit_number, question.marks) != (
+                part,
+                kind,
+                unit,
+                marks,
+            ):
+                raise ValueError(f"Invalid slot metadata for Q{key[0]}{key[1]}")
+
+        expected_total = sum(pattern.counts_for(unit).total_marks for unit in units)
+        total = sum(
+            next(q.marks for q in self.questions if q.question_number == number)
+            for number in sorted({q.question_number for q in self.questions})
+        )
+        if total != expected_total:
+            raise ValueError(f"Paper must total {expected_total} marks, got {total}")
+        return self
+
+    def _validate_legacy_layout(self) -> ExamPaperDraft:
         expected: dict[tuple[int, str], tuple[str, str, int, int]] = {}
         for number in range(1, 16):
             expected[(number, "")] = ("A", "mcq", math.ceil(number / 3), 1)
@@ -328,7 +419,9 @@ class ExamPaperDraft(BaseModel):
         for question in self.questions:
             key = (question.question_number, question.variant)
             if key in actual:
-                raise ValueError(f"Duplicate question slot: Q{question.question_number}{question.variant}")
+                raise ValueError(
+                    f"Duplicate question slot: Q{question.question_number}{question.variant}"
+                )
             actual[key] = question
 
         missing = sorted(set(expected) - set(actual))
@@ -349,7 +442,6 @@ class ExamPaperDraft(BaseModel):
             ):
                 raise ValueError(f"Invalid slot metadata for Q{key[0]}{key[1]}")
 
-        # Marks are counted once per question number; Part C is either/or.
         total = sum(
             next(q.marks for q in self.questions if q.question_number == number)
             for number in range(1, 26)
@@ -405,6 +497,8 @@ class PaperCreateRequest(BaseModel):
     exam_title: str | None = Field(default=None, max_length=255)
     selected_units: list[int] | None = None
     selected_topics: dict[str, list[str]] | None = None
+    pattern: PatternDefinition | None = None
+    pattern_id: uuid.UUID | None = None
 
 
 class UnitProgress(BaseModel):
@@ -475,6 +569,7 @@ class PaperSummary(BaseModel):
     status: str
     progress: PaperProgress
     difficulty: Difficulty = "Balanced"
+    max_marks: int = 0
     created_at: datetime
     completed_at: datetime | None
 
@@ -500,6 +595,7 @@ class PaperDetail(BaseModel):
     completed_at: datetime | None
     selected_units: list[int] = Field(default_factory=list)
     selected_topics: dict[str, list[str]] = Field(default_factory=dict)
+    per_unit_pattern: list[UnitPatternCounts] = Field(default_factory=list)
 
 
 class PaperStatusOut(BaseModel):
@@ -576,3 +672,120 @@ class HealthResponse(BaseModel):
 class ErrorResponse(BaseModel):
     detail: str
     context: dict[str, Any] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Teacher authentication
+# ---------------------------------------------------------------------------
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class TeacherOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    email: str
+    full_name: str | None = None
+    default_institution_name: str | None = None
+    default_exam_title: str | None = None
+    default_duration: str = "3 Hours"
+    default_difficulty: Difficulty = "Balanced"
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=320)
+    password: str = Field(min_length=8, max_length=200)
+    full_name: str | None = Field(default=None, max_length=255)
+
+    @field_validator("email")
+    @classmethod
+    def _valid_email(cls, value: str) -> str:
+        cleaned = value.strip().casefold()
+        if not _EMAIL_RE.match(cleaned):
+            raise ValueError("Enter a valid email address")
+        return cleaned
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=320)
+    password: str = Field(min_length=1, max_length=200)
+
+    @field_validator("email")
+    @classmethod
+    def _normalise_email(cls, value: str) -> str:
+        return value.strip().casefold()
+
+
+class TeacherUpdateRequest(BaseModel):
+    full_name: str | None = Field(default=None, max_length=255)
+    email: str | None = Field(default=None, max_length=320)
+    default_institution_name: str | None = Field(default=None, max_length=255)
+    default_exam_title: str | None = Field(default=None, max_length=255)
+    default_duration: str | None = Field(default=None, max_length=100)
+    default_difficulty: Difficulty | None = None
+
+    @field_validator("email")
+    @classmethod
+    def _valid_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().casefold()
+        if not _EMAIL_RE.match(cleaned):
+            raise ValueError("Enter a valid email address")
+        return cleaned
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=8, max_length=200)
+
+
+class SessionOut(BaseModel):
+    id: uuid.UUID
+    created_at: datetime
+    expires_at: datetime
+    last_used_at: datetime | None = None
+    user_agent: str | None = None
+    ip_address: str | None = None
+    current: bool = False
+
+
+class AuthResponse(BaseModel):
+    teacher: TeacherOut
+
+
+# ---------------------------------------------------------------------------
+# Saved question paper patterns
+# ---------------------------------------------------------------------------
+
+
+class PatternOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    duration: str
+    difficulty: Difficulty
+    per_unit: list[UnitPatternCounts]
+    max_marks: int
+    is_default: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class PatternCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    duration: str | None = Field(default=None, max_length=100)
+    difficulty: Difficulty | None = None
+    per_unit: list[UnitPatternCounts] = Field(min_length=1, max_length=5)
+    is_default: bool = False
+
+    @model_validator(mode="after")
+    def _validate_pattern(self) -> PatternCreateRequest:
+        units = [item.unit_number for item in self.per_unit]
+        if len(units) != len(set(units)):
+            raise ValueError("Each unit may appear only once in a pattern")
+        if not any(item.row_count for item in self.per_unit):
+            raise ValueError("A pattern must contain at least one question")
+        return self

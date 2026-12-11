@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 from ai_generator import AIConfigurationError, get_generator
 from config import settings
 from database import AsyncSessionLocal
-from docx_service import build_question_paper_docx
+from docx_service import build_answer_key_docx, build_question_paper_docx
 from models import (
     AnswerKey,
     Document,
@@ -31,6 +31,7 @@ from pdf_service import (
     generate_question_paper_pdf,
 )
 from storage_service import (
+    ANSWER_KEY_DOCX,
     ANSWER_KEY_PDF,
     QUESTION_DOCX,
     QUESTION_PDF,
@@ -51,10 +52,13 @@ from schemas import (
     DraftQuestion,
     ExamPaperDraft,
     PaperProgress,
+    PatternDefinition,
     QuestionOut,
     QuestionUpdateRequest,
     UnitGeneration,
+    UnitPatternCounts,
     UnitProgress,
+    default_pattern,
 )
 from sse import publish
 
@@ -144,26 +148,66 @@ def _set_unit_status(
     paper.progress = data
 
 
+def numbering_plan(
+    selected_units: list[int],
+    per_unit_pattern: list[UnitPatternCounts] | None = None,
+) -> tuple[dict[int, dict[str, int]], PatternDefinition]:
+    """Compute the start number and counts for each part of every unit.
+
+    Part A is numbered first across all units, then Part B, then Part C. Each
+    either/or pair occupies one number with two alternatives (a/b), so marks
+    for a pair are counted once.
+    """
+    units = sorted(set(selected_units))
+    if not units:
+        raise GenerationStateError("At least one unit must be selected")
+    if per_unit_pattern:
+        pattern = PatternDefinition(per_unit=per_unit_pattern)
+    else:
+        pattern = default_pattern(units)
+
+    plan: dict[int, dict[str, int]] = {}
+    number = 1
+    for unit in units:
+        counts = pattern.counts_for(unit)
+        plan[unit] = {
+            "mcq_start": number,
+            "mcq_count": counts.mcq_count,
+            "short_start": 0,
+            "short_count": counts.short_count,
+            "essay_start": 0,
+            "essay_pair_count": counts.essay_pair_count,
+        }
+        number += counts.mcq_count
+    for unit in units:
+        plan[unit]["short_start"] = number
+        number += plan[unit]["short_count"]
+    for unit in units:
+        plan[unit]["essay_start"] = number
+        number += plan[unit]["essay_pair_count"]
+    return plan, pattern
+
+
 def _unit_draft_questions(
     generation: UnitGeneration,
     unit_number: int,
-    selected_units: list[int],
-    *,
-    legacy: bool = False,
+    plan: dict[int, dict[str, int]],
 ) -> list[DraftQuestion]:
-    """Build persisted rows for one unit.
-
-    Every unit contributes 3 MCQs, 1 short answer and exactly one either/or
-    pair whose two alternatives share a single question number. Part C starts
-    at 4N + 1 for N selected units, so five units use Q21-Q25.
-    """
-    unit_index = selected_units.index(unit_number)
+    """Build persisted rows for one unit using the teacher's pattern counts."""
+    config = plan[unit_number]
     questions: list[DraftQuestion] = []
     position = 1
-    for index, mcq in enumerate(generation.mcqs):
+
+    mcqs = generation.mcqs[: config["mcq_count"]]
+    if len(mcqs) != config["mcq_count"]:
+        raise GenerationStateError(
+            f"Unit {unit_number} needs {config['mcq_count']} MCQs, "
+            f"got {len(generation.mcqs)}"
+        )
+    for index, mcq in enumerate(mcqs):
         questions.append(
             DraftQuestion(
-                question_number=unit_index * 3 + index + 1,
+                question_number=config["mcq_start"] + index,
                 part="A",
                 unit_number=unit_number,
                 kind="mcq",
@@ -173,41 +217,47 @@ def _unit_draft_questions(
                 bloom_level=mcq.bloom_level,
                 course_outcome=f"CO{unit_number}",
                 position=position,
-                answer=AnswerDraft(correct_option=mcq.correct_option, explanation=mcq.explanation),
+                answer=AnswerDraft(
+                    correct_option=mcq.correct_option, explanation=mcq.explanation
+                ),
             )
         )
         position += 1
-    questions.append(
-        DraftQuestion(
-            question_number=(
-                16 + unit_index
-                if legacy
-                else 3 * len(selected_units) + unit_index + 1
-            ),
-            part="B",
-            unit_number=unit_number,
-            kind="short",
-            marks=5,
-            text=generation.short_question.question,
-            bloom_level=generation.short_question.bloom_level,
-            course_outcome=f"CO{unit_number}",
-            position=position,
-            answer=AnswerDraft(
-                key_points=generation.short_question.answer_points,
-                rubric=generation.short_question.marking_rubric,
-            ),
+
+    shorts = generation.short_questions[: config["short_count"]]
+    if len(shorts) != config["short_count"]:
+        raise GenerationStateError(
+            f"Unit {unit_number} needs {config['short_count']} short-answer "
+            f"questions, got {len(generation.short_questions)}"
         )
-    )
-    position += 1
-    pairs = (generation.essay_pairs or [generation.essay_pair])[:1]
-    for pair in pairs:
-        if pair is None:
-            continue
-        number = (
-            21 + unit_index
-            if legacy
-            else 4 * len(selected_units) + unit_index + 1
+    for index, short in enumerate(shorts):
+        questions.append(
+            DraftQuestion(
+                question_number=config["short_start"] + index,
+                part="B",
+                unit_number=unit_number,
+                kind="short",
+                marks=5,
+                text=short.question,
+                bloom_level=short.bloom_level,
+                course_outcome=f"CO{unit_number}",
+                position=position,
+                answer=AnswerDraft(
+                    key_points=short.answer_points,
+                    rubric=short.marking_rubric,
+                ),
+            )
         )
+        position += 1
+
+    pairs = generation.essay_pairs[: config["essay_pair_count"]]
+    if len(pairs) != config["essay_pair_count"]:
+        raise GenerationStateError(
+            f"Unit {unit_number} needs {config['essay_pair_count']} either/or "
+            f"pairs, got {len(generation.essay_pairs)}"
+        )
+    for index, pair in enumerate(pairs):
+        number = config["essay_start"] + index
         for variant, part in (("a", pair.part_a), ("b", pair.part_b)):
             questions.append(
                 DraftQuestion(
@@ -253,102 +303,26 @@ def _event_questions(items: list[DraftQuestion]) -> list[dict[str, Any]]:
 def assemble_paper(
     generations: dict[int, UnitGeneration],
     selected_units: list[int] | None = None,
+    per_unit_pattern: list[UnitPatternCounts] | None = None,
 ) -> ExamPaperDraft:
-    questions: list[DraftQuestion] = []
-    position = 1
-    units = sorted(selected_units or range(1, 6))
     modern = selected_units is not None
-    question_number = 1
+    units = sorted(selected_units or range(1, 6))
+    plan, pattern = numbering_plan(units, per_unit_pattern if modern else None)
 
+    questions: list[DraftQuestion] = []
     for unit in units:
         generation = generations.get(unit)
         if generation is None:
             raise GenerationStateError(f"Missing generated content for Unit {unit}")
-        unit_index = units.index(unit)
+        questions.extend(_unit_draft_questions(generation, unit, plan))
 
-        for index, mcq in enumerate(generation.mcqs):
-            number = (
-                unit_index * 3 + index + 1
-                if modern
-                else (unit - 1) * 3 + index + 1
-            )
-            questions.append(
-                DraftQuestion(
-                    question_number=number,
-                    part="A",
-                    unit_number=unit,
-                    kind="mcq",
-                    variant="",
-                    marks=1,
-                    text=mcq.question,
-                    options=mcq.options,
-                    bloom_level=mcq.bloom_level,
-                    course_outcome=f"CO{unit}",
-                    position=position,
-                    answer=AnswerDraft(
-                        correct_option=mcq.correct_option,
-                        explanation=mcq.explanation,
-                    ),
-                )
-            )
-            position += 1
-            if modern:
-                question_number += 1
-
-        short_number = (3 * len(units) + units.index(unit) + 1) if modern else 15 + unit
-        questions.append(
-            DraftQuestion(
-                question_number=short_number,
-                part="B",
-                unit_number=unit,
-                kind="short",
-                variant="",
-                marks=5,
-                text=generation.short_question.question,
-                bloom_level=generation.short_question.bloom_level,
-                course_outcome=f"CO{unit}",
-                position=position,
-                answer=AnswerDraft(
-                    key_points=generation.short_question.answer_points,
-                    rubric=generation.short_question.marking_rubric,
-                ),
-            )
+    if modern:
+        return ExamPaperDraft(
+            questions=questions,
+            selected_units=units,
+            per_unit_pattern=pattern.per_unit,
         )
-        position += 1
-        if modern:
-            question_number = 3 * len(units) + units.index(unit) + 2
-
-        pairs = generation.essay_pairs or [generation.essay_pair]
-        for pair in pairs[:1]:
-            if pair is None:
-                continue
-            essay_number = (
-                4 * len(units) + units.index(unit) + 1
-                if modern
-                else 20 + unit
-            )
-            for variant, part in (("a", pair.part_a), ("b", pair.part_b)):
-                questions.append(
-                    DraftQuestion(
-                        question_number=essay_number,
-                        part="C",
-                        unit_number=unit,
-                        kind="essay",
-                        variant=variant,
-                        marks=10,
-                        text=part.question,
-                        bloom_level=part.bloom_level,
-                        course_outcome=f"CO{unit}",
-                        position=position,
-                        answer=AnswerDraft(
-                            key_points=part.answer_outline,
-                            rubric=part.marking_rubric,
-                        ),
-                    )
-                )
-                position += 1
-
-    return ExamPaperDraft(questions=questions, selected_units=units if modern else None)
+    return ExamPaperDraft(questions=questions)
 
 
 async def _save_questions(
@@ -431,25 +405,23 @@ def _pdf_questions(draft: ExamPaperDraft) -> list[ExamQuestionData]:
     return result
 
 
-EXPECTED_UNIT_ROWS = 6  # 3 MCQs + 1 short answer + 1 pair × 2 variants
+EXPECTED_UNIT_ROWS = 6  # legacy default: 3 MCQs + 1 short answer + 1 pair × 2 variants
 
 
-def _unit_rows_complete(questions: list[Question], *, legacy: bool = False) -> bool:
-    # Both the legacy five-unit layout and selected-unit papers now use one
-    # either/or pair per unit, so the expected shape is identical.
-    expected_rows = EXPECTED_UNIT_ROWS
-    if len(questions) != expected_rows:
+def _unit_rows_complete(
+    questions: list[Question], counts: UnitPatternCounts | None = None
+) -> bool:
+    counts = counts or UnitPatternCounts(unit_number=1)
+    if len(questions) != counts.row_count:
         return False
     mcqs = [item for item in questions if item.kind == "mcq"]
     shorts = [item for item in questions if item.kind == "short"]
     essays = [item for item in questions if item.kind == "essay"]
-    expected_essay_rows = 2
-    expected_essay_numbers = 1
     return (
-        len(mcqs) == 3
-        and len(shorts) == 1
-        and len(essays) == expected_essay_rows
-        and len({item.question_number for item in essays}) == expected_essay_numbers
+        len(mcqs) == counts.mcq_count
+        and len(shorts) == counts.short_count
+        and len(essays) == counts.essay_pair_count * 2
+        and len({item.question_number for item in essays}) == counts.essay_pair_count
     )
 
 
@@ -466,7 +438,9 @@ async def _load_questions_with_answers(
 
 
 def _draft_from_models(
-    questions: list[Question], selected_units: list[int] | None
+    questions: list[Question],
+    selected_units: list[int] | None,
+    per_unit_pattern: list[UnitPatternCounts] | None = None,
 ) -> ExamPaperDraft:
     return ExamPaperDraft(
         questions=[
@@ -493,6 +467,7 @@ def _draft_from_models(
             for item in questions
         ],
         selected_units=selected_units,
+        per_unit_pattern=per_unit_pattern,
     )
 
 
@@ -528,9 +503,14 @@ async def run_paper_generation(
                 return
             selected_units = sorted(paper.selected_units or [unit.unit_number for unit in units])
             selected_unit_rows = [unit for unit in units if unit.unit_number in selected_units]
-            # Legacy papers (created before topic-wise selection) store an empty
-            # selection and keep the original 90-mark, one-pair-per-unit layout.
+            # Legacy papers (created before flexible patterns) keep the original
+            # 90-mark, 3/1/1-per-unit layout unless a pattern snapshot exists.
             legacy_layout = not paper.selected_units
+            pattern_rows = paper.per_unit_pattern or []
+            plan, pattern = numbering_plan(
+                selected_units,
+                None if legacy_layout or not pattern_rows else pattern_rows,
+            )
             force_units = set(force_units or set())
 
             # Resume support: keep already-complete units from a previous run and
@@ -544,7 +524,8 @@ async def run_paper_generation(
                 for unit_number in selected_units
                 if unit_number not in force_units
                 and _unit_rows_complete(
-                    questions_by_unit.get(unit_number, []), legacy=legacy_layout
+                    questions_by_unit.get(unit_number, []),
+                    pattern.counts_for(unit_number),
                 )
             }
 
@@ -628,18 +609,21 @@ async def run_paper_generation(
                     },
                 )
                 try:
+                    counts = pattern.counts_for(unit.unit_number)
                     generation = await generator.generate_unit(
                         unit_number=unit.unit_number,
                         unit_title=unit.title or f"Unit {unit.unit_number}",
                         content=unit.content,
                         exam_metadata=metadata,
                         selected_topics=selected_topics,
+                        mcq_count=counts.mcq_count,
+                        short_count=counts.short_count,
+                        essay_pair_count=counts.essay_pair_count,
                     )
                     unit_items = _unit_draft_questions(
                         generation,
                         unit.unit_number,
-                        selected_units,
-                        legacy=legacy_layout,
+                        plan,
                     )
                     # Replace any partial rows from an earlier failed attempt only
                     # after the new generation has succeeded.
@@ -728,7 +712,9 @@ async def run_paper_generation(
             all_questions = await _load_questions_with_answers(session, paper.id)
             try:
                 draft = _draft_from_models(
-                    all_questions, None if legacy_layout else selected_units
+                    all_questions,
+                    None if legacy_layout else selected_units,
+                    None if legacy_layout else pattern.per_unit,
                 )
             except Exception as exc:  # noqa: BLE001
                 paper.status = "failed"
@@ -846,7 +832,7 @@ async def ensure_documents(
     existing = await current_documents(session, paper.id)
     result: dict[str, DocumentRow] = dict(existing)
 
-    for document_type in (QUESTION_PDF, QUESTION_DOCX, ANSWER_KEY_PDF):
+    for document_type in (QUESTION_PDF, QUESTION_DOCX, ANSWER_KEY_PDF, ANSWER_KEY_DOCX):
         current = existing.get(document_type)
         if not force and resolved_if_present(current) is not None:
             continue
@@ -863,6 +849,10 @@ async def ensure_documents(
             elif document_type == ANSWER_KEY_PDF:
                 await asyncio.to_thread(
                     generate_answer_key_pdf, ctx, pdf_questions, path
+                )
+            elif document_type == ANSWER_KEY_DOCX:
+                await asyncio.to_thread(
+                    build_answer_key_docx, paper, questions, path
                 )
             else:
                 await asyncio.to_thread(
@@ -966,6 +956,7 @@ def paper_summary(paper: QuestionPaper):
         status=paper.status,
         progress=_progress(paper),
         difficulty=paper.difficulty,
+        max_marks=paper.max_marks,
         created_at=paper.created_at,
         completed_at=paper.completed_at,
     )
@@ -995,6 +986,10 @@ def paper_detail(paper: QuestionPaper, questions: list[Question]):
         completed_at=paper.completed_at,
         selected_units=paper.selected_units or [],
         selected_topics=paper.selected_topics or {},
+        per_unit_pattern=[
+            UnitPatternCounts.model_validate(item)
+            for item in (paper.per_unit_pattern or [])
+        ],
     )
 
 
@@ -1017,6 +1012,31 @@ def answer_key_response(paper: QuestionPaper, questions: list[Question]) -> Answ
     )
 
 
+def _paper_essay_numbers(
+    units: list[int], plan: dict[int, dict[str, int]]
+) -> set[int]:
+    numbers: set[int] = set()
+    for unit in units:
+        start = plan[unit]["essay_start"]
+        numbers.update(
+            range(start, start + plan[unit]["essay_pair_count"])
+        )
+    return numbers
+
+
+def _paper_pattern_context(paper: QuestionPaper):
+    units = sorted(paper.selected_units or [1, 2, 3, 4, 5])
+    rows = paper.per_unit_pattern or []
+    plan, pattern = numbering_plan(units, None if not rows else rows)
+    max_number = sum(
+        plan[unit]["mcq_count"]
+        + plan[unit]["short_count"]
+        + plan[unit]["essay_pair_count"]
+        for unit in units
+    )
+    return units, plan, pattern, max_number
+
+
 async def regenerate_question(
     session: AsyncSession, paper_id: UUID, question_number: int, variant: str | None
 ):
@@ -1031,12 +1051,13 @@ async def regenerate_question(
     if paper.status != "ready":
         raise GenerationStateError("Questions can only be regenerated after the paper is ready.")
 
-    unit_count = len(paper.selected_units or [1, 2, 3, 4, 5])
-    if not 1 <= question_number <= 5 * unit_count:
-        raise ValueError(f"Question number must be between 1 and {5 * unit_count}")
+    units, plan, pattern, max_number = _paper_pattern_context(paper)
+    if not 1 <= question_number <= max_number:
+        raise ValueError(f"Question number must be between 1 and {max_number}")
 
+    essay_numbers = _paper_essay_numbers(units, plan)
     slot_variant = ""
-    if question_number > 4 * unit_count:
+    if question_number in essay_numbers:
         slot_variant = (variant or "").strip().lower()
         if slot_variant not in ("a", "b"):
             raise ValueError("Essay questions require variant 'a' or 'b'")
@@ -1161,12 +1182,13 @@ async def update_question(
         raise LookupError("Question paper not found")
     if paper.status != "ready":
         raise GenerationStateError("Questions can only be edited after the paper is ready.")
-    unit_count = len(paper.selected_units or [1, 2, 3, 4, 5])
-    if not 1 <= question_number <= 5 * unit_count:
-        raise ValueError(f"Question number must be between 1 and {5 * unit_count}")
+    units, plan, pattern, max_number = _paper_pattern_context(paper)
+    if not 1 <= question_number <= max_number:
+        raise ValueError(f"Question number must be between 1 and {max_number}")
 
+    essay_numbers = _paper_essay_numbers(units, plan)
     slot_variant = ""
-    if question_number > 4 * unit_count:
+    if question_number in essay_numbers:
         slot_variant = (variant or "").strip().lower()
         if slot_variant not in ("a", "b"):
             raise ValueError("Essay questions require variant 'a' or 'b'")

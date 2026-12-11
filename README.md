@@ -302,6 +302,56 @@ npm run build
 
 ---
 
+## CORS Configuration & Authentication Testing
+
+The development frontend and backend use credentialed cross-origin requests.
+FastAPI allows exactly these development origins:
+
+- `http://localhost:3000`
+- `http://127.0.0.1:3000`
+
+`backend/main.py` registers one `CORSMiddleware` instance with the configured
+`CORS_ORIGINS` list, `allow_credentials=True`, all methods, and all request
+headers. Wildcard origins are not used with credentials. The default and
+`backend/.env.example` values include both development origins; deployments
+should set `CORS_ORIGINS` to an explicit comma-separated allowlist.
+
+The frontend API client in `frontend/src/lib/api.ts` uses the configured
+`NEXT_PUBLIC_API_URL` and applies `credentials: "include"` to authentication and
+all other API requests. The local session cookie is `HttpOnly`, `Secure=false`
+for HTTP localhost development, and `SameSite=Lax`; production deployments
+should use HTTPS and set the secure cookie configuration appropriately.
+
+Automatic CORS regression coverage is split across:
+
+- `backend/tests/test_cors.py`: localhost and loopback preflight success,
+  credential and origin headers, rejected unrelated origins, unauthenticated
+  `/api/auth/me`, and registration preflight/validation.
+- `frontend/src/lib/api.test.ts`: configured backend URL, credentials on login,
+  `/api/auth/me`, and logout, API error propagation, and backend-unavailable
+  messaging.
+
+Run the backend suite from `backend` with:
+
+```powershell
+$env:TEST_DATABASE_URL="postgresql+asyncpg://qp_user@localhost:55433/question_paper_db"
+.venv\Scripts\python.exe -m pytest -v
+```
+
+Run frontend authentication tests, lint, and the production build from
+`frontend` with:
+
+```powershell
+npm test
+npm run lint
+npm run build
+```
+
+The CORS tests use FastAPI's `TestClient` and the existing isolated test
+database; they do not call OpenRouter or require a running production server.
+
+---
+
 ## Project structure
 
 ```
@@ -338,3 +388,75 @@ npm run build
 - There is no authentication or multi-user isolation; this is a single-teacher local workflow.
 - Free OpenRouter models can be rate-limited or unavailable. The app retries and falls back, but a paid/stable model is more reliable for production use.
 - PDFs are generated with ReportLab; the visual layout is formal but intentionally simple.
+
+---
+
+## Teacher Authentication & Flexible Exam Pattern
+
+The current teacher workspace supersedes the earlier single-user workflow described
+above. Teachers sign in with an email address and password, receive an opaque
+server-side session in the `examforge_session` HttpOnly cookie, and are redirected
+to the protected dashboard. Passwords are hashed with `hashlib.scrypt`; session
+tokens are stored only as SHA-256 hashes. Logout, password changes, session
+listing/revocation, profile settings, and protected workspace routes are supported.
+There are no institution or super-admin roles. The current local workflow supports
+teacher account registration so a new installation can be bootstrapped without an
+admin account.
+
+Every document, question paper, saved pattern, answer key, and download is filtered
+by the authenticated teacher on the backend. The first registered teacher may claim
+legacy pre-authentication rows whose ownership is still `NULL`; later teachers
+cannot access those rows.
+
+### Flexible pattern
+
+After syllabus extraction, each selected unit has independent counts for:
+
+- MCQs, worth 1 mark each;
+- 5-mark questions; and
+- 10-mark Either/Or pairs.
+
+Either/Or alternatives are stored as variants `a` and `b`, share one numbered
+question, and contribute only one 10-mark slot to the total. Numbering is generated
+from the configured distribution rather than a permanent Q1–Q25 layout. The
+frontend displays totals for numbered questions, each part, and maximum marks;
+backend schemas validate selected units, duplicate unit rows, non-empty patterns,
+and missing-unit distributions before generation. Duration and difficulty are
+stored with the pattern, and teachers can save, edit, delete, and reuse patterns.
+
+### Database and API changes
+
+Schema creation remains idempotent through the existing SQLAlchemy startup
+migrations (there is no Alembic dependency). The additions are `teachers`,
+`auth_sessions`, and `question_patterns`, plus nullable `teacher_id`,
+`pattern_id`, and `per_unit_pattern` ownership/snapshot columns on existing
+records. Existing tables and rows are not dropped.
+
+Authentication endpoints are:
+
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`;
+- `GET /api/auth/me`, `PATCH /api/auth/profile`;
+- `POST /api/auth/password`;
+- `GET /api/auth/sessions`, `DELETE /api/auth/sessions/{session_id}`.
+
+Pattern endpoints are `GET/POST /api/patterns`, `PUT/DELETE
+/api/patterns/{pattern_id}`. The existing document, paper, question, answer-key,
+stream, retry, edit, delete, and download endpoints now apply the same ownership
+checks. `GET /api/documents` and `GET /api/syllabus/{document_id}/download` support
+the My Syllabus section; papers can be searched, filtered, duplicated, and deleted.
+
+### Four exports
+
+Ready papers provide:
+
+1. `GET /api/export/{paper_id}/questions` — Question Paper PDF;
+2. `GET /api/export/{paper_id}/questions.docx` — editable Question Paper Word;
+3. `GET /api/export/{paper_id}/answers` — Answer Key PDF; and
+4. `GET /api/export/{paper_id}/answers.docx` — editable Answer Key Word.
+
+The Answer Key Word file is generated from the stored answer-key rows without
+another AI request. It includes examination metadata and logo where available,
+Part A MCQ answer/explanation tables, Part B model answers with key points and
+rubrics, and Part C's two separately labelled Either/Or alternatives with their
+own key points and marking schemes. The document uses editable text/tables and a
+page-number footer where supported.

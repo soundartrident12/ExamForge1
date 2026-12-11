@@ -31,25 +31,34 @@ DOCX_MIME = (
 QUESTION_PDF = "question_pdf"
 QUESTION_DOCX = "question_docx"
 ANSWER_KEY_PDF = "answer_key_pdf"
+ANSWER_KEY_DOCX = "answer_key_docx"
 
-GENERATED_DOCUMENT_TYPES = (QUESTION_PDF, QUESTION_DOCX, ANSWER_KEY_PDF)
+GENERATED_DOCUMENT_TYPES = (
+    QUESTION_PDF,
+    QUESTION_DOCX,
+    ANSWER_KEY_PDF,
+    ANSWER_KEY_DOCX,
+)
 
 _EXTENSIONS = {
     QUESTION_PDF: ".pdf",
     QUESTION_DOCX: ".docx",
     ANSWER_KEY_PDF: ".pdf",
+    ANSWER_KEY_DOCX: ".docx",
 }
 
 _MIME_TYPES = {
     QUESTION_PDF: PDF_MIME,
     QUESTION_DOCX: DOCX_MIME,
     ANSWER_KEY_PDF: PDF_MIME,
+    ANSWER_KEY_DOCX: DOCX_MIME,
 }
 
 _KIND_LABELS = {
     QUESTION_PDF: "QuestionPaper",
     QUESTION_DOCX: "QuestionPaper",
     ANSWER_KEY_PDF: "AnswerKey",
+    ANSWER_KEY_DOCX: "AnswerKey",
 }
 
 # Directory (relative to the storage root) for each generated document type.
@@ -57,6 +66,7 @@ _FOLDERS = {
     QUESTION_PDF: "generated/question_papers",
     QUESTION_DOCX: "generated/question_papers",
     ANSWER_KEY_PDF: "generated/answer_keys",
+    ANSWER_KEY_DOCX: "generated/answer_keys",
 }
 
 SYLLABUS_FOLDER = "uploads/syllabus"

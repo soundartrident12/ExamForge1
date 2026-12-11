@@ -98,6 +98,7 @@ export interface PaperDetail {
   completed_at: string | null;
   selected_units: number[];
   selected_topics: Record<string, string[]>;
+  per_unit_pattern: UnitPatternCounts[];
 }
 
 export interface PaperStatusResponse {
@@ -115,8 +116,78 @@ export interface PaperSummary {
   status: PaperStatus;
   progress: PaperProgress;
   difficulty: Difficulty;
+  max_marks: number;
   created_at: string;
   completed_at: string | null;
+}
+
+export interface UnitPatternCounts {
+  unit_number: number;
+  mcq_count: number;
+  short_count: number;
+  essay_pair_count: number;
+}
+
+export interface PatternDefinition {
+  name?: string | null;
+  duration?: string | null;
+  difficulty?: Difficulty | null;
+  per_unit: UnitPatternCounts[];
+}
+
+export interface SavedPattern {
+  id: string;
+  name: string;
+  duration: string;
+  difficulty: Difficulty;
+  per_unit: UnitPatternCounts[];
+  max_marks: number;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PatternInput {
+  name: string;
+  duration?: string | null;
+  difficulty?: Difficulty | null;
+  per_unit: UnitPatternCounts[];
+  is_default?: boolean;
+}
+
+export interface Teacher {
+  id: string;
+  email: string;
+  full_name: string | null;
+  default_institution_name: string | null;
+  default_exam_title: string | null;
+  default_duration: string;
+  default_difficulty: Difficulty;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+export interface AuthResponse {
+  teacher: Teacher;
+}
+
+export interface TeacherUpdate {
+  full_name?: string | null;
+  email?: string;
+  default_institution_name?: string | null;
+  default_exam_title?: string | null;
+  default_duration?: string;
+  default_difficulty?: Difficulty;
+}
+
+export interface AuthSession {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+  user_agent: string | null;
+  ip_address: string | null;
+  current: boolean;
 }
 
 export interface AnswerKeyEntry {
@@ -182,6 +253,8 @@ export interface CreatePaperMetadata {
   exam_title?: string;
   selected_units?: number[];
   selected_topics?: Record<string, string[]>;
+  pattern?: PatternDefinition;
+  pattern_id?: string;
 }
 
 export interface AnswerUpdate {
@@ -199,4 +272,333 @@ export interface QuestionUpdate {
   bloom_level?: BloomLevel;
   course_outcome?: CourseOutcome;
   answer?: AnswerUpdate;
+}
+
+// ---------------------------------------------------------------------------
+// STUDY module
+// ---------------------------------------------------------------------------
+
+export type StudyPriority = "High" | "Medium" | "Low";
+export type StudyTaskStatus = "pending" | "completed" | "skipped";
+export type StudyPlanStatus = "active" | "completed" | "archived";
+export type StudyKind = "study" | "practice" | "revision";
+
+export interface StudyScope {
+  selected_units: number[];
+  selected_topics: Record<string, string[]>;
+  selected_subtopics: Record<string, string[]>;
+}
+
+export interface StudyPlanTask {
+  id: string;
+  unit_number: number;
+  unit_title: string | null;
+  topic_title: string;
+  subtopic_title: string | null;
+  scheduled_date: string;
+  target_minutes: number;
+  priority: StudyPriority;
+  kind: StudyKind;
+  status: StudyTaskStatus;
+  explanation: string | null;
+  notes: string | null;
+  position: number;
+}
+
+export interface StudyPlanSummary {
+  id: string;
+  document_id: string;
+  title: string;
+  start_date: string;
+  end_date: string;
+  available_hours: number;
+  daily_hours: number;
+  status: StudyPlanStatus;
+  summary: {
+    disclaimer?: string;
+    available_minutes?: number;
+    study_minutes?: number;
+    practice_minutes?: number;
+    revision_minutes?: number;
+    unit_priorities?: {
+      unit_number: number;
+      unit_title: string;
+      priority: StudyPriority;
+      reason: string;
+    }[];
+  };
+  task_count: number;
+  completed_count: number;
+  planned_minutes: number;
+  completed_minutes: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudyPlan extends StudyPlanSummary {
+  tasks: StudyPlanTask[];
+}
+
+export interface StudyPlanInput {
+  document_id: string;
+  title: string;
+  start_date: string;
+  end_date: string;
+  daily_hours: number;
+  scope: StudyScope;
+}
+
+export interface MindMapNode {
+  id: string;
+  parentId: string | null;
+  label: string;
+  type: "unit" | "topic" | "subtopic";
+  unit_number: number | null;
+  topic_title: string | null;
+  position: { x: number; y: number };
+  collapsed: boolean;
+}
+
+export interface MindMap {
+  id: string;
+  document_id: string;
+  title: string;
+  nodes: MindMapNode[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MindMapInput {
+  document_id: string;
+  title: string;
+  scope: StudyScope;
+}
+
+export interface TimeAllocationItem {
+  id: string;
+  unit_number: number;
+  unit_title: string | null;
+  topic_title: string;
+  subtopic_title: string | null;
+  minutes: number;
+  category: StudyKind;
+  priority: StudyPriority;
+  rationale: string;
+}
+
+export interface TimeAllocation {
+  id: string;
+  document_id: string;
+  title: string;
+  total_minutes: number;
+  days: number;
+  start_date: string;
+  allocations: TimeAllocationItem[];
+  allocated_minutes: number;
+  remaining_minutes: number;
+  warnings: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TimeAllocationInput {
+  document_id: string;
+  title: string;
+  total_hours: number;
+  days: number;
+  start_date: string;
+  scope: StudyScope;
+}
+
+export interface ScheduleSession {
+  id: string;
+  date: string;
+  start_time: string;
+  end_time: string;
+  unit_number: number;
+  unit_title: string | null;
+  topic_title: string;
+  kind: StudyKind;
+  completed: boolean;
+  notes: string | null;
+}
+
+export interface StudySchedule {
+  id: string;
+  document_id: string;
+  plan_id: string | null;
+  title: string;
+  start_date: string;
+  days: number;
+  daily_start: string;
+  daily_end: string;
+  break_minutes: number;
+  sessions: ScheduleSession[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleInput {
+  document_id: string;
+  plan_id?: string | null;
+  title: string;
+  start_date: string;
+  days: number;
+  daily_start: string;
+  daily_end: string;
+  break_minutes: number;
+  scope: StudyScope;
+}
+
+export interface RevisionItem {
+  id: string;
+  unit_number: number;
+  unit_title: string | null;
+  topic_title: string;
+  subtopic_title: string | null;
+  revision_date: string;
+  kind: "review" | "practice" | "recall";
+  completed: boolean;
+  notes: string | null;
+}
+
+export interface RevisionPlan {
+  id: string;
+  document_id: string;
+  title: string;
+  start_date: string;
+  end_date: string;
+  items: RevisionItem[];
+  completed_count: number;
+  total_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RevisionInput {
+  document_id: string;
+  title: string;
+  start_date: string;
+  end_date: string;
+  scope: StudyScope;
+}
+
+export interface NoteSection {
+  heading: string;
+  points: string[];
+  origin: "source" | "generated";
+}
+
+export interface StudyNote {
+  id: string;
+  document_id: string;
+  title: string;
+  unit_number: number;
+  unit_title: string | null;
+  topic_title: string | null;
+  sections: NoteSection[];
+  source_excerpt: string;
+  generation_source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NoteInput {
+  document_id: string;
+  unit_number: number;
+  topic_title?: string | null;
+  title?: string | null;
+}
+
+export interface Flashcard {
+  id: string;
+  front: string;
+  back: string;
+  source: string;
+  origin: "source" | "generated";
+  known: boolean;
+  last_reviewed_at: string | null;
+}
+
+export interface FlashcardDeck {
+  id: string;
+  document_id: string;
+  title: string;
+  cards: Flashcard[];
+  known_count: number;
+  total_count: number;
+  generation_source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QuizQuestion {
+  id: string;
+  text: string;
+  options: string[];
+  correct_option: "A" | "B" | "C" | "D";
+  explanation: string;
+  unit_number: number;
+  topic_title: string | null;
+}
+
+export interface PracticeQuiz {
+  id: string;
+  document_id: string;
+  title: string;
+  questions: QuizQuestion[];
+  generation_source: string;
+  created_at: string;
+}
+
+export interface QuizResultItem {
+  question_id: string;
+  selected: string | null;
+  correct_option: string;
+  is_correct: boolean;
+  explanation: string;
+}
+
+export interface QuizAttempt {
+  id: string;
+  quiz_id: string;
+  score: number;
+  total: number;
+  percentage: number;
+  answers: Record<string, string>;
+  results: QuizResultItem[];
+  submitted_at: string;
+}
+
+export interface StudyProgress {
+  syllabus_count: number;
+  unit_count: number;
+  topic_count: number;
+  plan_count: number;
+  active_plan_count: number;
+  completed_plans: number;
+  planned_minutes: number;
+  completed_minutes: number;
+  pending_tasks: number;
+  completed_tasks: number;
+  revision_total: number;
+  revision_completed: number;
+  flashcard_total: number;
+  flashcard_known: number;
+  quiz_attempts: number;
+  quiz_average: number;
+  notes_count: number;
+  mind_map_count: number;
+  schedule_count: number;
+  today_tasks: StudyPlanTask[];
+  weekly_minutes: Record<string, number>;
+}
+
+export interface StudyDashboard {
+  progress: StudyProgress;
+  recent_plans: StudyPlanSummary[];
+  recent_notes: StudyNote[];
+  recent_decks: FlashcardDeck[];
+  recent_quizzes: PracticeQuiz[];
+  upcoming_tasks: StudyPlanTask[];
 }

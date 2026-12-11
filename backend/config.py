@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------ app
     app_name: str = "Automated Question Paper Generator"
-    cors_origins: str = "http://localhost:3000"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     max_upload_mb: int = 25
     max_pdf_pages: int = 300
     # Accept the documented STORAGE_ROOT name while keeping STORAGE_DIR working
@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     )
     default_institution_name: str = "University Examination Cell"
     default_exam_title: str = "End Semester Examination"
+
+    # --------------------------------------------------------------- auth
+    auth_session_days: int = 7
+    auth_cookie_name: str = "examforge_session"
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: str = "lax"
 
     # ------------------------------------------------------------- database
     database_url: str = (

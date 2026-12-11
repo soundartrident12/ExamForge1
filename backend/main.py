@@ -19,6 +19,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     status,
 )
@@ -31,6 +32,19 @@ from sqlalchemy.orm import selectinload
 import generation_service
 import storage_service
 from ai_generator import AIConfigurationError, get_generator
+from auth import (
+    CurrentTeacher,
+    bearer_token,
+    clear_session_cookie,
+    create_session,
+    hash_password,
+    normalise_email,
+    resolve_session,
+    revoke_all_sessions,
+    revoke_session,
+    set_session_cookie,
+    verify_password,
+)
 from config import settings
 from database import AsyncSessionLocal, dispose_db, get_session, init_db
 from logo_service import (
@@ -43,6 +57,7 @@ from generation_service import (
     answer_key_response,
     answer_out,
     initial_progress,
+    numbering_plan,
     paper_detail,
     paper_summary,
     question_out,
@@ -50,8 +65,17 @@ from generation_service import (
     run_paper_generation,
     update_question,
 )
-from models import Document, DocumentUnit, Question, QuestionPaper
+from models import (
+    AuthSession,
+    Document,
+    DocumentUnit,
+    Question,
+    QuestionPaper,
+    QuestionPattern,
+    Teacher,
+)
 from storage_service import (
+    ANSWER_KEY_DOCX,
     ANSWER_KEY_PDF,
     QUESTION_DOCX,
     QUESTION_PDF,
@@ -63,22 +87,35 @@ from pdf_service import (
 )
 from schemas import (
     AnswerKeyResponse,
+    AuthResponse,
     DocumentResponse,
     ErrorResponse,
     HealthResponse,
+    LoginRequest,
     PaperCreateRequest,
     PaperCreatedOut,
     PaperDetail,
     PaperStatusOut,
     PaperSummary,
+    PasswordChangeRequest,
+    PatternCreateRequest,
+    PatternDefinition,
+    PatternOut,
+    RegisterRequest,
     RegenerateRequest,
     RegenerateResponse,
     QuestionUpdateRequest,
     QuestionWithAnswerOut,
+    SessionOut,
+    TeacherOut,
+    TeacherUpdateRequest,
+    UnitPatternCounts,
     UnitSummary,
+    default_pattern,
 )
 from unit_splitter import UnitSegmentationError, segment_units
 from sse import subscribe, unsubscribe
+from study_routes import router as study_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -124,11 +161,14 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["Content-Disposition"],
 )
+
+# Additive STUDY module. EXAM routes above remain untouched.
+app.include_router(study_router)
 
 
 @app.exception_handler(PdfValidationError)
@@ -201,16 +241,104 @@ def _subject_fallback(filename: str) -> str:
     return stem[:200] or "Examination Subject"
 
 
-async def _load_paper(session: AsyncSession, paper_id: uuid.UUID) -> QuestionPaper:
+async def _load_paper(
+    session: AsyncSession, paper_id: uuid.UUID, teacher_id: uuid.UUID | None = None
+) -> QuestionPaper:
     statement = (
         select(QuestionPaper)
         .where(QuestionPaper.id == paper_id)
         .options(selectinload(QuestionPaper.document))
     )
+    if teacher_id is not None:
+        statement = statement.where(QuestionPaper.teacher_id == teacher_id)
     paper = (await session.execute(statement)).scalar_one_or_none()
     if paper is None:
         raise HTTPException(status_code=404, detail="Question paper not found")
     return paper
+
+
+async def _load_document(
+    session: AsyncSession, document_id: uuid.UUID, teacher_id: uuid.UUID
+) -> Document:
+    statement = (
+        select(Document)
+        .where(Document.id == document_id, Document.teacher_id == teacher_id)
+        .options(selectinload(Document.units))
+    )
+    document = (await session.execute(statement)).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Uploaded document not found")
+    return document
+
+
+def _teacher_out(teacher: Teacher) -> TeacherOut:
+    return TeacherOut.model_validate(teacher)
+
+
+def _pattern_out(pattern: QuestionPattern) -> PatternOut:
+    rows = [UnitPatternCounts.model_validate(item) for item in (pattern.per_unit or [])]
+    return PatternOut(
+        id=pattern.id,
+        name=pattern.name,
+        duration=pattern.duration,
+        difficulty=pattern.difficulty,
+        per_unit=rows,
+        max_marks=sum(item.total_marks for item in rows),
+        is_default=pattern.is_default,
+        created_at=pattern.created_at,
+        updated_at=pattern.updated_at,
+    )
+
+
+async def _pattern_for_units(
+    session: AsyncSession,
+    teacher: Teacher,
+    payload: PaperCreateRequest,
+    units: list[int],
+) -> tuple[PatternDefinition, uuid.UUID | None]:
+    """Resolve the effective pattern, then restrict it to selected units."""
+    pattern_id: uuid.UUID | None = None
+    if payload.pattern_id is not None:
+        stored = await session.get(QuestionPattern, payload.pattern_id)
+        if stored is None or stored.teacher_id != teacher.id:
+            raise HTTPException(status_code=404, detail="Saved pattern not found")
+        pattern = PatternDefinition(
+            name=stored.name,
+            duration=stored.duration,
+            difficulty=stored.difficulty,
+            per_unit=[UnitPatternCounts.model_validate(item) for item in stored.per_unit],
+        )
+        pattern_id = stored.id
+    elif payload.pattern is not None:
+        pattern = payload.pattern
+    else:
+        pattern = default_pattern(units)
+
+    wanted = set(units)
+    selected_rows = [item for item in pattern.per_unit if item.unit_number in wanted]
+    missing = wanted - {item.unit_number for item in selected_rows}
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "The selected pattern does not define every chosen unit. "
+                f"Missing units: {sorted(missing)}"
+            ),
+        )
+    selected_rows.sort(key=lambda item: item.unit_number)
+    if not any(item.row_count for item in selected_rows):
+        raise HTTPException(
+            status_code=422, detail="The pattern must contain at least one question."
+        )
+    return (
+        PatternDefinition(
+            name=pattern.name,
+            duration=pattern.duration,
+            difficulty=pattern.difficulty,
+            per_unit=selected_rows,
+        ),
+        pattern_id,
+    )
 
 
 async def _load_questions(
@@ -254,6 +382,278 @@ async def health() -> HealthResponse:
     )
 
 
+@app.post("/api/auth/register", response_model=AuthResponse, tags=["auth"], status_code=201)
+async def register(
+    payload: RegisterRequest,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+) -> AuthResponse:
+    existing = (
+        await session.execute(
+            select(Teacher).where(Teacher.email == normalise_email(payload.email))
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    teacher_count = (await session.execute(select(Teacher.id).limit(1))).first()
+    first_account = teacher_count is None
+
+    teacher = Teacher(
+        email=normalise_email(payload.email),
+        password_hash=hash_password(payload.password),
+        full_name=_clean_optional(payload.full_name),
+        default_institution_name=settings.default_institution_name,
+        default_exam_title=settings.default_exam_title,
+        default_duration="3 Hours",
+        default_difficulty="Balanced",
+    )
+    session.add(teacher)
+    await session.flush()
+
+    # Preserve pre-authentication local data for the first teacher account.
+    if first_account:
+        for model in (Document, QuestionPaper):
+            rows = (await session.execute(select(model).where(model.teacher_id.is_(None)))).scalars()
+            for row in rows:
+                row.teacher_id = teacher.id
+
+    await session.commit()
+    await session.refresh(teacher)
+    token, _ = await create_session(session, teacher, request)
+    set_session_cookie(response, token)
+    return AuthResponse(teacher=_teacher_out(teacher))
+
+
+@app.post("/api/auth/login", response_model=AuthResponse, tags=["auth"])
+async def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+) -> AuthResponse:
+    teacher = (
+        await session.execute(
+            select(Teacher).where(Teacher.email == normalise_email(payload.email))
+        )
+    ).scalar_one_or_none()
+    if teacher is None or not verify_password(payload.password, teacher.password_hash):
+        raise HTTPException(status_code=401, detail="Incorrect email or password.")
+    if not teacher.is_active:
+        raise HTTPException(status_code=403, detail="This account has been deactivated.")
+    token, _ = await create_session(session, teacher, request)
+    set_session_cookie(response, token)
+    return AuthResponse(teacher=_teacher_out(teacher))
+
+
+@app.post("/api/auth/logout", status_code=204, tags=["auth"])
+async def logout(
+    request: Request,
+    response: Response,
+    session: SessionDep,
+) -> Response:
+    row = getattr(request.state, "auth_session", None)
+    if row is not None:
+        await revoke_session(session, row)
+    clear_session_cookie(response)
+    response.status_code = 204
+    return response
+
+
+@app.get("/api/auth/me", response_model=AuthResponse, tags=["auth"])
+async def me(teacher: CurrentTeacher) -> AuthResponse:
+    return AuthResponse(teacher=_teacher_out(teacher))
+
+
+@app.patch("/api/auth/profile", response_model=AuthResponse, tags=["auth"])
+async def update_profile(
+    payload: TeacherUpdateRequest,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> AuthResponse:
+    fields = payload.model_fields_set
+    if "email" in fields and payload.email:
+        clash = (
+            await session.execute(
+                select(Teacher).where(
+                    Teacher.email == normalise_email(payload.email),
+                    Teacher.id != teacher.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if clash is not None:
+            raise HTTPException(status_code=409, detail="That email is already in use.")
+        teacher.email = normalise_email(payload.email)
+    if "full_name" in fields:
+        teacher.full_name = _clean_optional(payload.full_name)
+    if "default_institution_name" in fields:
+        teacher.default_institution_name = _clean_optional(payload.default_institution_name)
+    if "default_exam_title" in fields:
+        teacher.default_exam_title = _clean_optional(payload.default_exam_title)
+    if "default_duration" in fields and payload.default_duration:
+        teacher.default_duration = payload.default_duration
+    if "default_difficulty" in fields and payload.default_difficulty:
+        teacher.default_difficulty = payload.default_difficulty
+    await session.commit()
+    await session.refresh(teacher)
+    return AuthResponse(teacher=_teacher_out(teacher))
+
+
+@app.post("/api/auth/password", status_code=204, tags=["auth"])
+async def change_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> Response:
+    if not verify_password(payload.current_password, teacher.password_hash):
+        raise HTTPException(status_code=400, detail="The current password is incorrect.")
+    teacher.password_hash = hash_password(payload.new_password)
+    teacher.auth_version += 1
+    current = getattr(request.state, "auth_session", None)
+    if current is not None:
+        current.auth_version = teacher.auth_version
+    await session.flush()
+    await revoke_all_sessions(
+        session, teacher.id, keep_id=current.id if current else None
+    )
+    return Response(status_code=204)
+
+
+@app.get("/api/auth/sessions", response_model=list[SessionOut], tags=["auth"])
+async def list_sessions(
+    request: Request, teacher: CurrentTeacher, session: SessionDep
+) -> list[SessionOut]:
+    current = getattr(request.state, "auth_session", None)
+    rows = (
+        await session.execute(
+            select(AuthSession)
+            .where(
+                AuthSession.teacher_id == teacher.id,
+                AuthSession.revoked_at.is_(None),
+            )
+            .order_by(AuthSession.created_at.desc())
+        )
+    ).scalars()
+    return [
+        SessionOut(
+            id=row.id,
+            created_at=row.created_at,
+            expires_at=row.expires_at,
+            last_used_at=row.last_used_at,
+            user_agent=row.user_agent,
+            ip_address=row.ip_address,
+            current=current is not None and row.id == current.id,
+        )
+        for row in rows
+    ]
+
+
+@app.delete("/api/auth/sessions/{session_id}", status_code=204, tags=["auth"])
+async def revoke_teacher_session(
+    session_id: uuid.UUID,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> None:
+    row = await session.get(AuthSession, session_id)
+    if row is None or row.teacher_id != teacher.id:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if row.revoked_at is None:
+        await revoke_session(session, row)
+
+
+@app.get("/api/patterns", response_model=list[PatternOut], tags=["patterns"])
+async def list_patterns(
+    teacher: CurrentTeacher, session: SessionDep
+) -> list[PatternOut]:
+    rows = (
+        await session.execute(
+            select(QuestionPattern)
+            .where(QuestionPattern.teacher_id == teacher.id)
+            .order_by(QuestionPattern.is_default.desc(), QuestionPattern.updated_at.desc())
+        )
+    ).scalars()
+    return [_pattern_out(row) for row in rows]
+
+
+@app.post("/api/patterns", response_model=PatternOut, tags=["patterns"], status_code=201)
+async def create_pattern(
+    payload: PatternCreateRequest,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> PatternOut:
+    if payload.is_default:
+        rows = (
+            await session.execute(
+                select(QuestionPattern).where(
+                    QuestionPattern.teacher_id == teacher.id,
+                    QuestionPattern.is_default.is_(True),
+                )
+            )
+        ).scalars()
+        for row in rows:
+            row.is_default = False
+    pattern = QuestionPattern(
+        teacher_id=teacher.id,
+        name=payload.name.strip(),
+        duration=_clean_optional(payload.duration) or teacher.default_duration,
+        difficulty=payload.difficulty or teacher.default_difficulty,
+        per_unit=[item.model_dump() for item in payload.per_unit],
+        is_default=payload.is_default,
+    )
+    session.add(pattern)
+    await session.commit()
+    await session.refresh(pattern)
+    return _pattern_out(pattern)
+
+
+@app.put("/api/patterns/{pattern_id}", response_model=PatternOut, tags=["patterns"])
+async def update_pattern(
+    pattern_id: uuid.UUID,
+    payload: PatternCreateRequest,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> PatternOut:
+    pattern = await session.get(QuestionPattern, pattern_id)
+    if pattern is None or pattern.teacher_id != teacher.id:
+        raise HTTPException(status_code=404, detail="Saved pattern not found")
+    if payload.is_default:
+        rows = (
+            await session.execute(
+                select(QuestionPattern).where(
+                    QuestionPattern.teacher_id == teacher.id,
+                    QuestionPattern.is_default.is_(True),
+                    QuestionPattern.id != pattern.id,
+                )
+            )
+        ).scalars()
+        for row in rows:
+            row.is_default = False
+    pattern.name = payload.name.strip()
+    pattern.duration = _clean_optional(payload.duration) or pattern.duration
+    pattern.difficulty = payload.difficulty or pattern.difficulty
+    pattern.per_unit = [item.model_dump() for item in payload.per_unit]
+    pattern.is_default = payload.is_default
+    await session.commit()
+    await session.refresh(pattern)
+    return _pattern_out(pattern)
+
+
+@app.delete("/api/patterns/{pattern_id}", status_code=204, tags=["patterns"])
+async def delete_pattern(
+    pattern_id: uuid.UUID,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> None:
+    pattern = await session.get(QuestionPattern, pattern_id)
+    if pattern is None or pattern.teacher_id != teacher.id:
+        raise HTTPException(status_code=404, detail="Saved pattern not found")
+    await session.delete(pattern)
+    await session.commit()
+
+
+
 @app.post(
     "/api/upload",
     response_model=DocumentResponse,
@@ -268,6 +668,7 @@ async def health() -> HealthResponse:
 )
 async def upload_document(
     session: SessionDep,
+    teacher: CurrentTeacher,
     file: Annotated[UploadFile, File(description="Text-based PDF syllabus")],
     subject_name: Annotated[str | None, Form()] = None,
     course_code: Annotated[str | None, Form()] = None,
@@ -285,8 +686,8 @@ async def upload_document(
     filename = file.filename or "syllabus.pdf"
     if not filename.casefold().endswith(".pdf"):
         raise HTTPException(status_code=415, detail="Only PDF files are accepted.")
-    if max_marks != 90:
-        raise HTTPException(status_code=422, detail="This question paper pattern is fixed at 90 marks.")
+    if max_marks < 1 or max_marks > 1000:
+        raise HTTPException(status_code=422, detail="Max marks must be between 1 and 1000.")
     selected_difficulty = _normalise_difficulty(difficulty)
     logo_data = await _read_logo(logo)
 
@@ -326,6 +727,7 @@ async def upload_document(
         raise HTTPException(status_code=422, detail=f"Could not parse the PDF: {exc}") from exc
 
     document = Document(
+        teacher_id=teacher.id,
         original_filename=filename[:255],
         stored_path=stored.relative_path,
         relative_file_path=stored.relative_path,
@@ -337,11 +739,15 @@ async def upload_document(
         subject_name=_clean_optional(subject_name) or _subject_fallback(filename),
         course_code=_clean_optional(course_code),
         exam_date=_clean_optional(exam_date),
-        duration=_clean_optional(duration) or "3 Hours",
-        max_marks=90,
+        duration=_clean_optional(duration) or teacher.default_duration or "3 Hours",
+        max_marks=max_marks,
         difficulty=selected_difficulty,
-        institution_name=_clean_optional(institution_name) or settings.default_institution_name,
-        exam_title=_clean_optional(exam_title) or settings.default_exam_title,
+        institution_name=_clean_optional(institution_name)
+        or teacher.default_institution_name
+        or settings.default_institution_name,
+        exam_title=_clean_optional(exam_title)
+        or teacher.default_exam_title
+        or settings.default_exam_title,
         logo_data=logo_data,
         raw_text=extracted.full_text,
         segmentation_method=segmentation.method,
@@ -405,6 +811,70 @@ async def upload_document(
     )
 
 
+@app.get("/api/documents", response_model=list[DocumentResponse], tags=["documents"])
+async def list_documents(
+    teacher: CurrentTeacher,
+    session: SessionDep,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[DocumentResponse]:
+    rows = (
+        await session.execute(
+            select(Document)
+            .where(Document.teacher_id == teacher.id)
+            .options(selectinload(Document.units))
+            .order_by(Document.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars()
+    return [
+        DocumentResponse(
+            document_id=document.id,
+            original_filename=document.original_filename,
+            page_count=document.page_count,
+            subject_name=document.subject_name,
+            course_code=document.course_code,
+            exam_date=document.exam_date,
+            duration=document.duration,
+            max_marks=document.max_marks,
+            difficulty=document.difficulty,
+            institution_name=document.institution_name,
+            exam_title=document.exam_title,
+            logo_data=document.logo_data,
+            segmentation_method=document.segmentation_method,
+            warnings=document.warnings or [],
+            units=[
+                UnitSummary(
+                    unit_number=unit.unit_number,
+                    title=unit.title,
+                    char_count=unit.char_count,
+                    page_start=unit.page_start,
+                    page_end=unit.page_end,
+                    topics=unit.topics or [],
+                )
+                for unit in sorted(document.units, key=lambda item: item.unit_number)
+            ],
+            created_at=document.created_at,
+        )
+        for document in rows
+    ]
+
+
+@app.delete("/api/syllabus/{syllabus_id}", status_code=204, tags=["documents"])
+async def delete_syllabus(
+    syllabus_id: uuid.UUID,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> None:
+    document = await _load_document(session, syllabus_id, teacher.id)
+    try:
+        path = storage_service.resolve_document_path(document.relative_file_path)
+        storage_service.remove_file(path)
+    except StorageError:
+        pass
+    await session.delete(document)
+    await session.commit()
+
+
 @app.post(
     "/api/papers",
     response_model=PaperCreatedOut,
@@ -415,15 +885,9 @@ async def create_paper(
     payload: PaperCreateRequest,
     background_tasks: BackgroundTasks,
     session: SessionDep,
+    teacher: CurrentTeacher,
 ) -> PaperCreatedOut:
-    statement = (
-        select(Document)
-        .where(Document.id == payload.document_id)
-        .options(selectinload(Document.units))
-    )
-    document = (await session.execute(statement)).scalar_one_or_none()
-    if document is None:
-        raise HTTPException(status_code=404, detail="Uploaded document not found")
+    document = await _load_document(session, payload.document_id, teacher.id)
     if sorted(unit.unit_number for unit in document.units) != [1, 2, 3, 4, 5]:
         raise HTTPException(
             status_code=422,
@@ -454,27 +918,48 @@ async def create_paper(
     }
     if not selected_topics:
         raise HTTPException(status_code=422, detail="Select at least one topic or subtopic.")
-    max_marks = 18 * len(selected_units)
+
+    pattern, pattern_id = await _pattern_for_units(
+        session, teacher, payload, selected_units
+    )
+    max_marks = pattern.total_marks
 
     paper = QuestionPaper(
         document_id=document.id,
+        teacher_id=teacher.id,
+        pattern_id=pattern_id,
         subject_name=_clean_optional(payload.subject_name)
         or document.subject_name
         or _subject_fallback(document.original_filename),
         course_code=_clean_optional(payload.course_code) or document.course_code,
         exam_date=_clean_optional(payload.exam_date) or document.exam_date,
-        duration=_clean_optional(payload.duration) or document.duration or "3 Hours",
+        duration=(
+            _clean_optional(payload.duration)
+            or pattern.duration
+            or document.duration
+            or teacher.default_duration
+            or "3 Hours"
+        ),
         max_marks=max_marks,
-        difficulty=payload.difficulty or document.difficulty or "Balanced",
+        difficulty=(
+            payload.difficulty
+            or pattern.difficulty
+            or document.difficulty
+            or teacher.default_difficulty
+            or "Balanced"
+        ),
         institution_name=_clean_optional(payload.institution_name)
         or document.institution_name
+        or teacher.default_institution_name
         or settings.default_institution_name,
         exam_title=_clean_optional(payload.exam_title)
         or document.exam_title
+        or teacher.default_exam_title
         or settings.default_exam_title,
         logo_data=document.logo_data,
         selected_units=selected_units,
         selected_topics=selected_topics,
+        per_unit_pattern=[item.model_dump() for item in pattern.per_unit],
         status="queued",
         progress=initial_progress(
             [unit for unit in document.units if unit.unit_number in selected_units]
@@ -494,22 +979,90 @@ async def create_paper(
 
 @app.get("/api/papers", response_model=list[PaperSummary], tags=["papers"])
 async def list_papers(
+    teacher: CurrentTeacher,
     session: SessionDep,
     limit: int = Query(default=20, ge=1, le=100),
+    q: str | None = Query(default=None, max_length=120),
+    paper_status: str | None = Query(default=None, alias="status", max_length=20),
 ) -> list[PaperSummary]:
+    statement = select(QuestionPaper).where(QuestionPaper.teacher_id == teacher.id)
+    if paper_status:
+        statement = statement.where(QuestionPaper.status == paper_status)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        statement = statement.where(
+            QuestionPaper.subject_name.ilike(pattern)
+            | QuestionPaper.course_code.ilike(pattern)
+            | QuestionPaper.exam_title.ilike(pattern)
+        )
     rows = (
         await session.execute(
-            select(QuestionPaper)
-            .order_by(QuestionPaper.created_at.desc())
-            .limit(limit)
+            statement.order_by(QuestionPaper.created_at.desc()).limit(limit)
         )
     ).scalars()
     return [paper_summary(paper) for paper in rows]
 
 
+@app.post(
+    "/api/papers/{paper_id}/duplicate",
+    response_model=PaperCreatedOut,
+    tags=["papers"],
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def duplicate_paper(
+    paper_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    session: SessionDep,
+    teacher: CurrentTeacher,
+) -> PaperCreatedOut:
+    source = await _load_paper(session, paper_id, teacher.id)
+    statement = (
+        select(Document)
+        .where(Document.id == source.document_id)
+        .options(selectinload(Document.units))
+    )
+    document = (await session.execute(statement)).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Source syllabus not found")
+    selected_units = source.selected_units or [unit.unit_number for unit in document.units]
+    copy = QuestionPaper(
+        document_id=document.id,
+        teacher_id=teacher.id,
+        pattern_id=source.pattern_id,
+        subject_name=source.subject_name,
+        course_code=source.course_code,
+        exam_date=source.exam_date,
+        duration=source.duration,
+        max_marks=source.max_marks,
+        difficulty=source.difficulty,
+        institution_name=source.institution_name,
+        exam_title=source.exam_title,
+        logo_data=source.logo_data,
+        selected_units=list(selected_units),
+        selected_topics=dict(source.selected_topics or {}),
+        per_unit_pattern=list(source.per_unit_pattern or []),
+        status="queued",
+        progress=initial_progress(
+            [unit for unit in document.units if unit.unit_number in selected_units]
+        ),
+        model_name="mock-generator" if settings.ai_mode == "mock" else settings.openrouter_model,
+    )
+    session.add(copy)
+    await session.commit()
+    await session.refresh(copy)
+    background_tasks.add_task(run_paper_generation, copy.id)
+    return PaperCreatedOut(
+        paper_id=copy.id,
+        status=copy.status,
+        message="Duplicate queued for generation.",
+    )
+
+
 @app.get("/api/papers/{paper_id}", response_model=PaperDetail, tags=["papers"])
-async def get_paper(paper_id: uuid.UUID, session: SessionDep) -> PaperDetail:
-    paper = await _load_paper(session, paper_id)
+async def get_paper(
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> PaperDetail:
+    paper = await _load_paper(session, paper_id, teacher.id)
     questions = await _load_questions(session, paper_id)
     return paper_detail(paper, questions)
 
@@ -519,8 +1072,10 @@ async def get_paper(paper_id: uuid.UUID, session: SessionDep) -> PaperDetail:
     response_model=PaperStatusOut,
     tags=["papers"],
 )
-async def get_paper_status(paper_id: uuid.UUID, session: SessionDep) -> PaperStatusOut:
-    paper = await _load_paper(session, paper_id)
+async def get_paper_status(
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> PaperStatusOut:
+    paper = await _load_paper(session, paper_id, teacher.id)
     return PaperStatusOut(
         id=paper.id,
         status=paper.status,
@@ -530,8 +1085,10 @@ async def get_paper_status(paper_id: uuid.UUID, session: SessionDep) -> PaperSta
 
 
 @app.get("/api/papers/{paper_id}/stream", tags=["papers"])
-async def stream_paper(paper_id: uuid.UUID, session: SessionDep) -> StreamingResponse:
-    paper = await _load_paper(session, paper_id)
+async def stream_paper(
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> StreamingResponse:
+    paper = await _load_paper(session, paper_id, teacher.id)
     queue = subscribe(paper_id)
     questions = await _load_questions(session, paper_id, with_answers=True)
 
@@ -589,8 +1146,10 @@ async def stream_paper(paper_id: uuid.UUID, session: SessionDep) -> StreamingRes
     response_model=AnswerKeyResponse,
     tags=["papers"],
 )
-async def get_answer_key(paper_id: uuid.UUID, session: SessionDep) -> AnswerKeyResponse:
-    paper = await _load_paper(session, paper_id)
+async def get_answer_key(
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> AnswerKeyResponse:
+    paper = await _load_paper(session, paper_id, teacher.id)
     if paper.status != "ready":
         raise HTTPException(status_code=409, detail="The answer key is not ready yet.")
     questions = await _load_questions(session, paper_id, with_answers=True)
@@ -607,10 +1166,14 @@ async def retry_paper(
     paper_id: uuid.UUID,
     background_tasks: BackgroundTasks,
     session: SessionDep,
+    teacher: CurrentTeacher,
 ) -> PaperCreatedOut:
     statement = (
         select(QuestionPaper)
-        .where(QuestionPaper.id == paper_id)
+        .where(
+            QuestionPaper.id == paper_id,
+            QuestionPaper.teacher_id == teacher.id,
+        )
         .options(selectinload(QuestionPaper.document).selectinload(Document.units))
     )
     paper = (await session.execute(statement)).scalar_one_or_none()
@@ -679,7 +1242,9 @@ async def regenerate_endpoint(
     question_number: int,
     payload: RegenerateRequest,
     session: SessionDep,
+    teacher: CurrentTeacher,
 ) -> RegenerateResponse:
+    await _load_paper(session, paper_id, teacher.id)
     try:
         question = await regenerate_question(
             session, paper_id, question_number, payload.variant
@@ -710,7 +1275,9 @@ async def edit_question_endpoint(
     question_number: int,
     payload: QuestionUpdateRequest,
     session: SessionDep,
+    teacher: CurrentTeacher,
 ) -> RegenerateResponse:
+    await _load_paper(session, paper_id, teacher.id)
     try:
         question = await update_question(
             session, paper_id, question_number, payload, payload.variant
@@ -738,7 +1305,9 @@ async def edit_answer_key_endpoint(
     question_number: int,
     payload: QuestionUpdateRequest,
     session: SessionDep,
+    teacher: CurrentTeacher,
 ) -> RegenerateResponse:
+    await _load_paper(session, paper_id, teacher.id)
     if payload.answer is None:
         raise HTTPException(status_code=422, detail="Answer-key changes require an answer object.")
     try:
@@ -762,8 +1331,9 @@ async def _serve_paper_document(
     paper_id: uuid.UUID,
     session: AsyncSession,
     document_type: str,
+    teacher: Teacher,
 ) -> FileResponse:
-    paper = await _load_paper(session, paper_id)
+    paper = await _load_paper(session, paper_id, teacher.id)
     if paper.status != "ready":
         raise HTTPException(
             status_code=409, detail="The generated documents are not ready yet."
@@ -788,32 +1358,43 @@ async def _serve_paper_document(
 
 @app.get("/api/papers/{paper_id}/download/pdf", tags=["downloads"])
 async def download_paper_pdf(
-    paper_id: uuid.UUID, session: SessionDep
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    return await _serve_paper_document(paper_id, session, QUESTION_PDF)
+    return await _serve_paper_document(paper_id, session, QUESTION_PDF, teacher)
 
 
 @app.get("/api/papers/{paper_id}/download/docx", tags=["downloads"])
 async def download_paper_docx(
-    paper_id: uuid.UUID, session: SessionDep
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    return await _serve_paper_document(paper_id, session, QUESTION_DOCX)
+    return await _serve_paper_document(paper_id, session, QUESTION_DOCX, teacher)
 
 
 @app.get("/api/papers/{paper_id}/download/answer-key", tags=["downloads"])
 async def download_paper_answer_key(
-    paper_id: uuid.UUID, session: SessionDep
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    return await _serve_paper_document(paper_id, session, ANSWER_KEY_PDF)
+    return await _serve_paper_document(paper_id, session, ANSWER_KEY_PDF, teacher)
+
+
+@app.get("/api/papers/{paper_id}/download/answer-key-docx", tags=["downloads"])
+@app.get("/api/export/{paper_id}/answers.docx", tags=["downloads"])
+@app.get(
+    "/api/papers/{paper_id}/answer-key.docx",
+    include_in_schema=False,
+    tags=["downloads"],
+)
+async def download_paper_answer_key_docx(
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> FileResponse:
+    return await _serve_paper_document(paper_id, session, ANSWER_KEY_DOCX, teacher)
 
 
 @app.get("/api/syllabus/{syllabus_id}/download", tags=["downloads"])
 async def download_syllabus(
-    syllabus_id: uuid.UUID, session: SessionDep
+    syllabus_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    document = await session.get(Document, syllabus_id)
-    if document is None:
-        raise HTTPException(status_code=404, detail="Syllabus document not found")
+    document = await _load_document(session, syllabus_id, teacher.id)
     try:
         path = storage_service.resolve_document_path(document.relative_file_path)
     except StorageError as exc:
@@ -836,30 +1417,32 @@ async def download_syllabus(
 @app.get("/api/export/{paper_id}/questions", tags=["downloads"])
 @app.get("/api/papers/{paper_id}/question-paper.pdf", include_in_schema=False)
 async def download_question_paper(
-    paper_id: uuid.UUID, session: SessionDep
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    return await _serve_paper_document(paper_id, session, QUESTION_PDF)
+    return await _serve_paper_document(paper_id, session, QUESTION_PDF, teacher)
 
 
 @app.get("/api/export/{paper_id}/answers", tags=["downloads"])
 @app.get("/api/papers/{paper_id}/answer-key.pdf", include_in_schema=False)
 async def download_answer_key(
-    paper_id: uuid.UUID, session: SessionDep
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    return await _serve_paper_document(paper_id, session, ANSWER_KEY_PDF)
+    return await _serve_paper_document(paper_id, session, ANSWER_KEY_PDF, teacher)
 
 
 @app.get("/api/export/{paper_id}/questions.docx", tags=["downloads"])
 @app.get("/api/papers/{paper_id}/question-paper.docx", include_in_schema=False)
 async def download_question_paper_docx(
-    paper_id: uuid.UUID, session: SessionDep
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
-    return await _serve_paper_document(paper_id, session, QUESTION_DOCX)
+    return await _serve_paper_document(paper_id, session, QUESTION_DOCX, teacher)
 
 
 @app.delete("/api/papers/{paper_id}", status_code=204, tags=["papers"])
-async def delete_paper(paper_id: uuid.UUID, session: SessionDep) -> None:
-    paper = await _load_paper(session, paper_id)
+async def delete_paper(
+    paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> None:
+    paper = await _load_paper(session, paper_id, teacher.id)
     await storage_service.delete_paper_files(session, paper)
     await session.delete(paper)
     await session.commit()

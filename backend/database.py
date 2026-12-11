@@ -47,6 +47,12 @@ async def init_db() -> None:
             "ALTER TABLE document_units ADD COLUMN IF NOT EXISTS topics JSONB NOT NULL DEFAULT '[]'::jsonb",
             "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS selected_units JSONB NOT NULL DEFAULT '[]'::jsonb",
             "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS selected_topics JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS per_unit_pattern JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS teacher_id UUID",
+            "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS teacher_id UUID",
+            "ALTER TABLE question_papers ADD COLUMN IF NOT EXISTS pattern_id UUID",
+            "CREATE INDEX IF NOT EXISTS ix_documents_teacher_id ON documents (teacher_id)",
+            "CREATE INDEX IF NOT EXISTS ix_question_papers_teacher_id ON question_papers (teacher_id)",
             # File-system storage metadata. Only relative paths are persisted.
             "ALTER TABLE documents ADD COLUMN IF NOT EXISTS stored_filename VARCHAR(255)",
             "ALTER TABLE documents ADD COLUMN IF NOT EXISTS relative_file_path TEXT",

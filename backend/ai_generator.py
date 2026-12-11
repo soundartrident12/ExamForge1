@@ -285,15 +285,14 @@ def _prompt_json_format(schema: type[BaseModel]) -> str:
     if schema.__name__ == "UnitGeneration":
         properties = schema_json.get("properties", {})
         properties.pop("essay_pair", None)
+        properties.pop("short_question", None)
         required = schema_json.get("required", [])
-        if "essay_pair" in required:
-            required.remove("essay_pair")
-        essay_pairs = properties.get("essay_pairs")
-        if isinstance(essay_pairs, dict):
-            essay_pairs["minItems"] = 1
-            essay_pairs["maxItems"] = 1
-        if "essay_pairs" in properties and "essay_pairs" not in required:
-            required.append("essay_pairs")
+        for legacy in ("essay_pair", "short_question"):
+            if legacy in required:
+                required.remove(legacy)
+        for key in ("essay_pairs", "short_questions"):
+            if key in properties and key not in required:
+                required.append(key)
     rendered = json.dumps(schema_json, ensure_ascii=False, separators=(",", ":"))
     return (
         "Return exactly one JSON object and nothing else. Do not use Markdown "
@@ -350,6 +349,9 @@ class QuestionGenerator:
         content: str,
         exam_metadata: dict[str, Any],
         selected_topics: list[str] | None = None,
+        mcq_count: int = 3,
+        short_count: int = 1,
+        essay_pair_count: int = 1,
     ) -> UnitGeneration:
         if self.mode == "mock":
             return self._mock_unit_generation(
@@ -358,6 +360,9 @@ class QuestionGenerator:
                 content,
                 difficulty=str(exam_metadata.get("difficulty") or "Balanced"),
                 selected_topics=selected_topics,
+                mcq_count=mcq_count,
+                short_count=short_count,
+                essay_pair_count=essay_pair_count,
             )
 
         context = self._select_context(content)
@@ -373,6 +378,22 @@ class QuestionGenerator:
             "plain text (no Markdown) and obey the schema exactly. "
             "Respond with the JSON object only; do not write a plan or reasoning text."
         )
+        mcq_instruction = (
+            f"- Exactly {mcq_count} multiple-choice question(s) (MCQs)."
+            if mcq_count
+            else "- Do not include any MCQs; set mcqs to an empty array."
+        )
+        short_instruction = (
+            f"- Exactly {short_count} short-answer question(s) worth 5 marks each."
+            if short_count
+            else "- Do not include short-answer questions; set short_questions to an empty array."
+        )
+        essay_instruction = (
+            f"- Exactly {essay_pair_count} either/or essay pair(s) worth 10 marks each, "
+            "in the `essay_pairs` array."
+            if essay_pair_count
+            else "- Do not include essay pairs; set essay_pairs to an empty array."
+        )
         human = f"""
 EXAM CONTEXT
 {json.dumps(exam_metadata, ensure_ascii=False, indent=2)}
@@ -384,23 +405,23 @@ DIFFICULTY PROFILE
 {difficulty} — {_difficulty_guidance(difficulty)}
 
 REQUIRED CONTENT
-- Exactly 3 multiple-choice questions (MCQs).
+{mcq_instruction}
   * Each MCQ must have exactly four distinct, plausible options.
   * Exactly one option is correct; set correct_option to its letter (A/B/C/D).
   * Include a concise explanation of why the correct option is right.
   * Do not prefix questions with numbers and do not put "A)" inside option text.
   * At least one MCQ should test understanding/application, not only recall.
-- Exactly 1 short-answer question worth 5 marks.
-  * Include 3-6 concrete answer key points and 2-4 marking rubric notes.
-- Exactly 1 either/or essay pair worth 10 marks, in the `essay_pairs` array.
-  * Provide exactly one object in `essay_pairs` (not two).
-  * The pair's part_a and part_b must be clearly different questions drawn from this unit.
-  * Both choices together form ONE 10-mark either/or question; they are alternatives, not two separate questions.
+{short_instruction}
+  * Include 3-6 concrete answer key points and 2-4 marking rubric notes per question.
+{essay_instruction}
+  * Provide exactly {essay_pair_count} object(s) in `essay_pairs`, not more.
+  * Each pair's part_a and part_b must be clearly different questions drawn from this unit.
+  * Both choices in a pair together form ONE 10-mark either/or question; they are alternatives, not two separate questions.
   * Each choice needs a detailed answer outline of at least 4-8 points and 2-4 marking notes.
-  * Do not use the legacy `essay_pair` field.
+  * Do not use the legacy `essay_pair` or `short_question` fields.
 - Never reference "the text", "the syllabus", or page numbers in a question.
 - Keep all content strictly within Unit {unit_number} and the selected topics only.
-- Return ONE JSON object with top-level keys: unit_title, mcqs, short_question, essay_pairs.
+- Return ONE JSON object with top-level keys: unit_title, mcqs, short_questions, essay_pairs.
   Never return a bare array, a list of questions, or a single question object.
 - Complete the JSON object first; do not spend output tokens on prose.
 {_tag_guidance(unit_number)}
@@ -606,7 +627,7 @@ UNIT CONTENT:
         if self.mode == "mock":
             return self._mock_unit_generation(
                 unit_number, unit_title, content, difficulty=difficulty, selected_topics=selected_topics
-            ).short_question
+            ).short_questions[0]
         context = self._select_context(content)
         human = f"""
 Create ONE replacement 5-mark short-answer question for Unit {unit_number} ({unit_title}).
@@ -647,7 +668,7 @@ UNIT CONTENT:
         if self.mode == "mock":
             pair = self._mock_unit_generation(
                 unit_number, unit_title, content, difficulty=difficulty, selected_topics=selected_topics
-            ).essay_pair
+            ).essay_pairs[0]
             return pair.part_a if variant == "a" else pair.part_b
         context = self._select_context(content)
         human = f"""
@@ -893,8 +914,8 @@ UNIT CONTENT:
                 failure_note = (
                     "The previous JSON failed strict validation. Return ONE JSON "
                     "object (not an array and not a single question) with top-level "
-                    "keys unit_title, mcqs, short_question, essay_pairs (exactly one "
-                    "pair). Fix every listed error:\n"
+                    "keys unit_title, mcqs, short_questions, essay_pairs. "
+                    "Fix every listed error:\n"
                     + details
                 )
                 logger.warning(
@@ -976,7 +997,7 @@ UNIT CONTENT:
                         "The previous response could not be parsed as valid JSON. "
                         "Return ONE JSON object (not an array and not a single "
                         "question) with top-level keys unit_title, mcqs, "
-                        "short_question, essay_pairs (exactly one pair), with no "
+                        "short_questions, essay_pairs, with no "
                         f"Markdown or commentary. Error: {summary}"
                     )
                 logger.warning(
@@ -1143,6 +1164,9 @@ UNIT CONTENT:
         content: str,
         difficulty: str = "Balanced",
         selected_topics: list[str] | None = None,
+        mcq_count: int = 3,
+        short_count: int = 1,
+        essay_pair_count: int = 1,
     ) -> UnitGeneration:
         topic = selected_topics[0] if selected_topics else self._topic(content, unit_title, unit_number)
         mcq_bloom, short_bloom, essay_bloom = self._mock_bloom_levels(difficulty)
@@ -1249,12 +1273,40 @@ UNIT CONTENT:
             ),
         }
         pair_one = EssayPairItem.model_validate(pair)
+
+        generated_mcqs: list[OptionMCQ] = []
+        for index in range(mcq_count):
+            base = mcqs[index % len(mcqs)]
+            suffix = "" if index < len(mcqs) else f" (Set {index + 1})"
+            generated_mcqs.append(
+                base.model_copy(update={"question": base.question + suffix})
+            )
+        shorts: list[ShortQuestionItem] = []
+        for index in range(short_count):
+            suffix = "" if index == 0 else f" (Set {index + 1})"
+            shorts.append(
+                short.model_copy(update={"question": short.question + suffix})
+            )
+        pairs: list[EssayPairItem] = []
+        for index in range(essay_pair_count):
+            suffix = "" if index == 0 else f" (Set {index + 1})"
+            pairs.append(
+                EssayPairItem.model_validate(
+                    {
+                        "part_a": pair_one.part_a.model_copy(
+                            update={"question": pair_one.part_a.question + suffix}
+                        ),
+                        "part_b": pair_one.part_b.model_copy(
+                            update={"question": pair_one.part_b.question + suffix}
+                        ),
+                    }
+                )
+            )
         return UnitGeneration(
             unit_title=unit_title or f"Unit {unit_number}",
-            mcqs=mcqs,
-            short_question=short,
-            essay_pair=pair_one,
-            essay_pairs=[pair_one],
+            mcqs=generated_mcqs,
+            short_questions=shorts,
+            essay_pairs=pairs,
         )
 
 
