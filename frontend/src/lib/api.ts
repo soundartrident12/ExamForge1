@@ -1,8 +1,11 @@
 import type {
   AnswerKeyResponse,
+  AudioLesson,
+  AudioLessonPage,
   AuthResponse,
   AuthSession,
   CreatePaperMetadata,
+  DocumentOutline,
   DocumentResponse,
   HealthResponse,
   PaperCreatedResponse,
@@ -10,6 +13,8 @@ import type {
   PaperStatusResponse,
   PaperSummary,
   PatternInput,
+  PresentationDeck,
+  PresentationPage,
   QuestionUpdate,
   RegenerateResponse,
   SavedPattern,
@@ -39,6 +44,10 @@ import type {
   TimeAllocation,
   TimeAllocationInput,
   TimeAllocationItem,
+  TutorThread,
+  TutorThreadPage,
+  VideoGenerationJob,
+  VideoGenerationRequest,
 } from "./types";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(
@@ -856,6 +865,8 @@ export async function generateFlashcards(input: {
   title: string;
   scope: StudyScope;
   card_count: number;
+  difficulty?: "Easy" | "Medium" | "Hard" | "Mixed";
+  card_type?: "Definitions" | "Concepts" | "Important Questions" | "Examples" | "Mixed";
 }): Promise<FlashcardDeck> {
   return apiFetch<FlashcardDeck>(
     "/api/study/flashcard-decks/generate",
@@ -890,11 +901,11 @@ export async function updateFlashcardDeck(
 export async function reviewFlashcard(
   deckId: string,
   cardId: string,
-  known: boolean,
+  rating: "Again" | "Hard" | "Good" | "Easy",
 ): Promise<FlashcardDeck> {
   return apiFetch<FlashcardDeck>(
     `/api/study/flashcard-decks/${deckId}/cards/${encodeURIComponent(cardId)}`,
-    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify({ known }) },
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify({ rating }) },
     20_000,
   );
 }
@@ -912,6 +923,10 @@ export async function generateQuiz(input: {
   title: string;
   scope: StudyScope;
   question_count: number;
+  question_type?: "Multiple Choice Questions" | "True or False" | "Fill in the Blanks" | "Mixed";
+  difficulty?: "Easy" | "Medium" | "Hard" | "Mixed";
+  quiz_mode?: "Practice Mode" | "Exam Mode";
+  timer?: "No Timer" | "5 Minutes" | "10 Minutes" | "15 Minutes" | "30 Minutes";
 }): Promise<PracticeQuiz> {
   return apiFetch<PracticeQuiz>(
     "/api/study/quizzes/generate",
@@ -935,10 +950,16 @@ export async function deleteQuiz(quizId: string): Promise<void> {
 export async function submitQuizAttempt(
   quizId: string,
   answers: Record<string, string>,
+  timeTakenSeconds?: number,
+  markedForReview?: string[],
 ): Promise<QuizAttempt> {
   return apiFetch<QuizAttempt>(
     `/api/study/quizzes/${quizId}/attempts`,
-    { method: "POST", headers: STUDY_JSON, body: JSON.stringify({ answers }) },
+    {
+      method: "POST",
+      headers: STUDY_JSON,
+      body: JSON.stringify({ answers, time_taken_seconds: timeTakenSeconds, marked_for_review: markedForReview }),
+    },
     30_000,
   );
 }
@@ -957,4 +978,235 @@ async function downloadStudyFile(path: string, fallbackName: string): Promise<vo
     cache: "no-store",
   });
   await saveResponseAsFile(response, fallbackName);
+}
+
+// ---------------------------------------------------------------------------
+// AI study workspace
+// ---------------------------------------------------------------------------
+
+export function documentFileUrl(documentId: string): string {
+  return `${API_URL}/api/documents/${documentId}/file`;
+}
+
+export async function getDocumentOutline(
+  documentId: string,
+): Promise<DocumentOutline> {
+  return apiFetch<DocumentOutline>(
+    `/api/documents/${documentId}/outline`,
+    {},
+    45_000,
+  );
+}
+
+export async function createTutorThread(input: {
+  document_id: string;
+  scope: StudyScope;
+  title?: string;
+  question?: string;
+}): Promise<TutorThread> {
+  return apiFetch<TutorThread>(
+    "/api/workspace/tutor/threads",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    120_000,
+  );
+}
+
+export async function getTutorThreads(
+  documentId: string,
+  limit = 30,
+  offset = 0,
+): Promise<TutorThreadPage> {
+  const params = new URLSearchParams({
+    document_id: documentId,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return apiFetch<TutorThreadPage>(
+    `/api/workspace/tutor/threads?${params.toString()}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getTutorThread(threadId: string): Promise<TutorThread> {
+  return apiFetch<TutorThread>(
+    `/api/workspace/tutor/threads/${threadId}`,
+    {},
+    20_000,
+  );
+}
+
+export async function sendTutorMessage(
+  threadId: string,
+  content: string,
+): Promise<TutorThread> {
+  return apiFetch<TutorThread>(
+    `/api/workspace/tutor/threads/${threadId}/messages`,
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify({ content }) },
+    120_000,
+  );
+}
+
+export async function deleteTutorThread(threadId: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/workspace/tutor/threads/${threadId}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+export async function generateAudioLesson(input: {
+  document_id: string;
+  scope: StudyScope;
+  title?: string;
+  segment_count?: number;
+}): Promise<AudioLesson> {
+  return apiFetch<AudioLesson>(
+    "/api/workspace/audio/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    120_000,
+  );
+}
+
+export async function getAudioLessons(
+  documentId: string,
+  limit = 30,
+  offset = 0,
+): Promise<AudioLessonPage> {
+  const params = new URLSearchParams({
+    document_id: documentId,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return apiFetch<AudioLessonPage>(
+    `/api/workspace/audio?${params.toString()}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getAudioLesson(lessonId: string): Promise<AudioLesson> {
+  return apiFetch<AudioLesson>(`/api/workspace/audio/${lessonId}`, {}, 20_000);
+}
+
+export async function deleteAudioLesson(lessonId: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/workspace/audio/${lessonId}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+export async function downloadAudioLessonText(lessonId: string): Promise<void> {
+  await downloadStudyFile(
+    `/api/workspace/audio/${lessonId}/export.txt`,
+    "audio-lesson.txt",
+  );
+}
+
+export async function generatePresentation(input: {
+  document_id: string;
+  scope: StudyScope;
+  title?: string;
+  slide_count?: number;
+}): Promise<PresentationDeck> {
+  return apiFetch<PresentationDeck>(
+    "/api/workspace/presentations/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    120_000,
+  );
+}
+
+export async function getPresentations(
+  documentId: string,
+  limit = 30,
+  offset = 0,
+): Promise<PresentationPage> {
+  const params = new URLSearchParams({
+    document_id: documentId,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return apiFetch<PresentationPage>(
+    `/api/workspace/presentations?${params.toString()}`,
+    {},
+    20_000,
+  );
+}
+
+export async function getPresentation(
+  presentationId: string,
+): Promise<PresentationDeck> {
+  return apiFetch<PresentationDeck>(
+    `/api/workspace/presentations/${presentationId}`,
+    {},
+    20_000,
+  );
+}
+
+export async function downloadPresentation(
+  presentationId: string,
+): Promise<void> {
+  await downloadStudyFile(
+    `/api/workspace/presentations/${presentationId}/download`,
+    "study-deck.pptx",
+  );
+}
+
+export async function deletePresentation(
+  presentationId: string,
+): Promise<void> {
+  await apiFetch<void>(
+    `/api/workspace/presentations/${presentationId}`,
+    { method: "DELETE" },
+    15_000,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// VIDEO GENERATION
+// ---------------------------------------------------------------------------
+
+export async function generateVideo(
+  input: VideoGenerationRequest,
+): Promise<VideoGenerationJob> {
+  return apiFetch<VideoGenerationJob>(
+    "/api/videos/generate",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
+    30_000,
+  );
+}
+
+export async function getVideos(limit = 50): Promise<VideoGenerationJob[]> {
+  return apiFetch<VideoGenerationJob[]>(`/api/videos?limit=${limit}`, {}, 20_000);
+}
+
+export async function getVideoStatus(jobId: string): Promise<VideoGenerationJob> {
+  return apiFetch<VideoGenerationJob>(`/api/videos/${jobId}`, {}, 20_000);
+}
+
+export function videoStreamUrl(jobId: string): string {
+  return `${API_URL}/api/videos/${jobId}/stream`;
+}
+
+export async function downloadVideo(jobId: string): Promise<void> {
+  const url = `${API_URL}/api/videos/${jobId}/download`;
+  const response = await fetch(url, {
+    credentials: "include",
+    cache: "no-store",
+  });
+  await saveResponseAsFile(response, `video-${jobId}.mp4`);
+}
+
+export async function deleteVideo(jobId: string): Promise<void> {
+  await apiFetch<void>(`/api/videos/${jobId}`, { method: "DELETE" }, 15_000);
+}
+
+export function videoPreviewUrl(jobId: string): string {
+  return `${API_URL}/api/videos/${jobId}/preview`;
+}
+
+export function videoStatusStreamUrl(jobId: string, token?: string): string {
+  const url = `${API_URL}/api/videos/${jobId}/status-stream`;
+  return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }

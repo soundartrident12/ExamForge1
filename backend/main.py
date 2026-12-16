@@ -29,6 +29,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+import document_outline
 import generation_service
 import storage_service
 from ai_generator import AIConfigurationError, get_generator
@@ -73,6 +74,7 @@ from models import (
     QuestionPaper,
     QuestionPattern,
     Teacher,
+    VideoGeneration,
 )
 from storage_service import (
     ANSWER_KEY_DOCX,
@@ -116,6 +118,9 @@ from schemas import (
 from unit_splitter import UnitSegmentationError, segment_units
 from sse import subscribe, unsubscribe
 from study_routes import router as study_router
+from workspace_routes import router as workspace_router
+from video_routes import router as video_router
+from workspace_schemas import DocumentOutlineOut
 
 logging.basicConfig(
     level=logging.INFO,
@@ -164,11 +169,18 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=[
+        "Content-Disposition",
+        "Content-Range",
+        "Accept-Ranges",
+        "X-Total-Count",
+    ],
 )
 
-# Additive STUDY module. EXAM routes above remain untouched.
+# Additive STUDY, AI WORKSPACE, and VIDEO modules. EXAM routes above remain untouched.
 app.include_router(study_router)
+app.include_router(workspace_router)
+app.include_router(video_router)
 
 
 @app.exception_handler(PdfValidationError)
@@ -361,6 +373,7 @@ async def root() -> dict[str, str]:
     }
 
 
+@app.get("/health", response_model=HealthResponse, tags=["meta"])
 @app.get("/api/health", response_model=HealthResponse, tags=["meta"])
 async def health() -> HealthResponse:
     database_ok = True
@@ -857,6 +870,32 @@ async def list_documents(
         )
         for document in rows
     ]
+
+
+@app.get(
+    "/api/documents/{document_id}/outline",
+    response_model=DocumentOutlineOut,
+    tags=["documents"],
+)
+async def get_document_outline(
+    document_id: uuid.UUID,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> DocumentOutlineOut:
+    document = await _load_document(session, document_id, teacher.id)
+    try:
+        path = storage_service.resolve_document_path(document.relative_file_path)
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=404, detail="Syllabus file is not available."
+        ) from exc
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404, detail="Syllabus file is missing from storage."
+        )
+    return await asyncio.to_thread(
+        document_outline.build_document_outline, document, path
+    )
 
 
 @app.delete("/api/syllabus/{syllabus_id}", status_code=204, tags=["documents"])
@@ -1388,6 +1427,31 @@ async def download_paper_answer_key_docx(
     paper_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
     return await _serve_paper_document(paper_id, session, ANSWER_KEY_DOCX, teacher)
+
+
+@app.get("/api/documents/{document_id}/file", tags=["documents"])
+async def stream_document_file(
+    document_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
+) -> FileResponse:
+    """Serve the original syllabus inline for the authorised PDF viewer."""
+    document = await _load_document(session, document_id, teacher.id)
+    try:
+        path = storage_service.resolve_document_path(document.relative_file_path)
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=404, detail="Syllabus file is not available."
+        ) from exc
+    if not path.is_file():
+        raise HTTPException(
+            status_code=404, detail="Syllabus file is missing from storage."
+        )
+    return FileResponse(
+        path,
+        media_type=document.mime_type or "application/pdf",
+        filename=storage_service.safe_upload_filename(document.original_filename),
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @app.get("/api/syllabus/{syllabus_id}/download", tags=["downloads"])

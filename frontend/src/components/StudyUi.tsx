@@ -3,7 +3,9 @@
 import { AlertTriangle, BookOpen, Loader2, Sparkles } from "lucide-react";
 import Link from "next/link";
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useState,
@@ -300,3 +302,64 @@ export function UnitScopePicker({
     </div>
   );
 }
+
+// Documents context for study workspace
+
+interface StudyDocumentsContextValue {
+  documents: DocumentResponse[];
+  loading: boolean;
+  error: string | null;
+}
+
+const StudyDocumentsContext = createContext<StudyDocumentsContextValue | null>(null);
+
+export function StudyDocumentsProvider({ children, value }: { children: ReactNode; value: DocumentResponse[] }) {
+  const [documents, setDocuments] = useState<DocumentResponse[]>(value);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setTimeout(() => {
+      if (!cancelled) setLoading(true);
+    }, 0);
+    getDocuments(100)
+      .then((rows) => {
+        if (!cancelled) {
+          setDocuments(rows);
+          setError(null);
+        }
+      })
+      .catch((loadError) => {
+        if (!cancelled) {
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Could not load your syllabus files.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return (
+    <StudyDocumentsContext.Provider value={{ documents, loading, error }}>
+      {children}
+    </StudyDocumentsContext.Provider>
+  );
+}
+
+export function useStudyDocumentsContext() {
+  const context = useContext(StudyDocumentsContext);
+  if (!context) {
+    throw new Error("useStudyDocumentsContext must be used within a StudyDocumentsProvider");
+  }
+  return context;
+}
+
+export { StudyDocumentsContext };

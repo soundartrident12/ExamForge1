@@ -604,6 +604,9 @@ class PracticeQuiz(Base):
     generation_source: Mapped[str] = mapped_column(
         String(30), default="study-engine", nullable=False
     )
+    # Quiz settings
+    quiz_mode: Mapped[str] = mapped_column(String(20), default="Practice Mode", nullable=False)
+    timer_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
@@ -628,8 +631,152 @@ class QuizAttempt(Base):
     answers: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     score: Mapped[int] = mapped_column(Integer, nullable=False)
     total: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Exam mode fields
+    time_taken_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    marked_for_review: Mapped[list[str]] = mapped_column(JSONB, default=list)
     submitted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
 
     quiz: Mapped[PracticeQuiz] = relationship(back_populates="attempts")
+
+
+# ---------------------------------------------------------------------------
+# AI WORKSPACE — tutor, audio lessons and presentation decks.
+# ---------------------------------------------------------------------------
+
+
+class TutorThread(Base):
+    """A teacher-owned AI tutor conversation grounded in one syllabus."""
+
+    __tablename__ = "tutor_threads"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    scope: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    messages: Mapped[list[TutorMessage]] = relationship(
+        back_populates="thread",
+        cascade="all, delete-orphan",
+        order_by="TutorMessage.created_at",
+    )
+
+
+class TutorMessage(Base):
+    __tablename__ = "tutor_messages"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    thread_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tutor_threads.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(20), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    citations: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    source: Mapped[str] = mapped_column(String(20), default="ai", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    thread: Mapped[TutorThread] = relationship(back_populates="messages")
+
+
+class AudioLesson(Base):
+    """A syllabus-grounded lesson script played with the browser voice."""
+
+    __tablename__ = "audio_lessons"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    scope: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    segments: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    source: Mapped[str] = mapped_column(String(20), default="ai", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+class Presentation(Base):
+    """A syllabus-grounded slide deck exported as PPTX."""
+
+    __tablename__ = "presentations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    scope: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    slides: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    source: Mapped[str] = mapped_column(String(20), default="ai", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+# ---------------------------------------------------------------------------
+# VIDEO GENERATION — AI Animated Teaching Videos
+# ---------------------------------------------------------------------------
+
+
+class VideoGeneration(Base):
+    """An AI-generated animated teaching video for a syllabus topic."""
+
+    __tablename__ = "video_generations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    scope: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+
+    # Video settings
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
+    language: Mapped[str] = mapped_column(String(20), default="English", nullable=False)
+    voice_gender: Mapped[str] = mapped_column(String(10), default="Male", nullable=False)
+    animation_style: Mapped[str] = mapped_column(String(30), default="Animated Classroom", nullable=False)
+
+    # Generation status
+    status: Mapped[str] = mapped_column(
+        String(30), default="queued", nullable=False, index=True
+    )
+    progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    current_stage: Mapped[str] = mapped_column(String(100), default="Initializing...", nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Output
+    video_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    video_duration: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    video_file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

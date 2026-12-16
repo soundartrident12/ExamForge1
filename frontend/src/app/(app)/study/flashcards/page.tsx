@@ -3,6 +3,7 @@
 import {
   ArrowLeft,
   ArrowRight,
+  Bookmark,
   Check,
   Layers,
   Loader2,
@@ -10,26 +11,27 @@ import {
   RotateCcw,
   Save,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
 import { RequireAuth } from "@/components/RequireAuth";
+import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useToast } from "@/components/ToastProvider";
 import {
-  StudyDocumentSelect,
   StudyEmpty,
   StudyError,
   StudyField,
   StudyLoading,
-  UnitScopePicker,
   emptyScope,
   studyButtonClass,
   studyInputClass,
   studySecondaryButtonClass,
-  useStudyDocuments,
+  useStudyDocumentsContext,
 } from "@/components/StudyUi";
+import { useStudySelection } from "@/context/StudySelectionContext";
 import {
   deleteFlashcardDeck,
   generateFlashcards,
@@ -37,11 +39,11 @@ import {
   reviewFlashcard,
   updateFlashcardDeck,
 } from "@/lib/api";
-import type { Flashcard, FlashcardDeck } from "@/lib/types";
+import type { Flashcard, FlashcardDeck, FlashcardDifficulty, FlashcardCardType, FlashcardRating, DocumentResponse } from "@/lib/types";
 
 export default function FlashcardsPage() {
-  const { documents, loading: documentsLoading, error: documentsError } =
-    useStudyDocuments();
+  const { documents } = useStudyDocumentsContext();
+  const { scope, documentId, setDocument, setScope, loading: scopeLoading } = useStudySelection();
   const { pushToast } = useToast();
   const [decks, setDecks] = useState<FlashcardDeck[]>([]);
   const [decksLoading, setDecksLoading] = useState(true);
@@ -54,18 +56,74 @@ export default function FlashcardsPage() {
   const [saving, setSaving] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [showProgress, setShowProgress] = useState(true);
 
-  const [documentId, setDocumentId] = useState("");
   const [title, setTitle] = useState("");
   const [cardCount, setCardCount] = useState(12);
-  const [scope, setScope] = useState(emptyScope());
+  const [difficulty, setDifficulty] = useState<FlashcardDifficulty>("Mixed");
+  const [cardType, setCardType] = useState<FlashcardCardType>("Mixed");
 
   const activeDocumentId = documentId || documents[0]?.document_id || "";
   const selectedDocument =
-    documents.find((item) => item.document_id === activeDocumentId) ?? null;
+    documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
   const defaultTitle = selectedDocument
     ? `${selectedDocument.subject_name || "Syllabus"} flashcards`
     : "";
+
+  const currentCard = cardsDraft[index] ?? null;
+  const knownCount = cardsDraft.filter((card) => card.known).length;
+  const bookmarkedCount = cardsDraft.filter((card) => card.bookmarked).length;
+
+  // Keyboard navigation
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (!selected || reviewing) return;
+      switch (e.key) {
+        case "ArrowRight":
+          if (!flipped) setFlipped(true);
+          else if (index < cardsDraft.length - 1) {
+            setFlipped(false);
+            setIndex((i) => i + 1);
+          }
+          break;
+        case "ArrowLeft":
+          if (flipped) setFlipped(false);
+          else if (index > 0) {
+            setFlipped(false);
+            setIndex((i) => i - 1);
+          }
+          break;
+        case " ":
+        case "Enter":
+          e.preventDefault();
+          setFlipped((v) => !v);
+          break;
+        case "1": // Again
+          if (flipped) handleReview("Again");
+          break;
+        case "2": // Hard
+          if (flipped) handleReview("Hard");
+          break;
+        case "3": // Good
+          if (flipped) handleReview("Good");
+          break;
+        case "4": // Easy
+          if (flipped) handleReview("Easy");
+          break;
+        case "b": // Bookmark
+          if (currentCard) toggleBookmark(currentCard.id);
+          break;
+        default:
+          break;
+      }
+    },
+    [selected, flipped, index, cardsDraft.length, reviewing]
+  );
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [handleKeyDown]);
 
   useEffect(() => {
     let cancelled = false;
@@ -120,6 +178,8 @@ export default function FlashcardsPage() {
         title: title.trim() || defaultTitle || "Flashcard deck",
         scope,
         card_count: cardCount,
+        difficulty,
+        card_type: cardType,
       });
       setDecks((current) => [created, ...current]);
       selectDeck(created);
@@ -140,20 +200,26 @@ export default function FlashcardsPage() {
     setCardsDraft((current) =>
       current.map((card) => (card.id === cardId ? { ...card, ...patch } : card)),
     );
+    if (selected) {
+      setSelected((s) => s ? { ...s, cards: s.cards.map((card) => card.id === cardId ? { ...card, ...patch } : card) } : null);
+    }
   }
 
-  async function handleReview(known: boolean) {
+  function toggleBookmark(cardId: string) {
+    updateCard(cardId, { bookmarked: !cardsDraft.find(c => c.id === cardId)?.bookmarked });
+  }
+
+  async function handleReview(rating: FlashcardRating) {
     if (!selected || !cardsDraft[index]) return;
     setReviewing(true);
     try {
-      const updated = await reviewFlashcard(selected.id, cardsDraft[index].id, known);
+      const updated = await reviewFlashcard(selected.id, cardsDraft[index].id, rating);
       setSelected(updated);
       setDecks((current) =>
         current.map((item) => (item.id === updated.id ? updated : item)),
       );
       updateCard(cardsDraft[index].id, {
-        known,
-        last_reviewed_at: new Date().toISOString(),
+        ...updated.cards.find(c => c.id === cardsDraft[index].id),
       });
       setFlipped(false);
       setIndex((value) => Math.min(updated.cards.length - 1, value + 1));
@@ -204,7 +270,7 @@ export default function FlashcardsPage() {
 
   async function handleDelete() {
     if (!selected) return;
-    if (!window.confirm(`Delete “${selected.title}”? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
     try {
       await deleteFlashcardDeck(selected.id);
       setDecks((current) => current.filter((item) => item.id !== selected.id));
@@ -219,8 +285,15 @@ export default function FlashcardsPage() {
     }
   }
 
-  const currentCard = cardsDraft[index] ?? null;
-  const knownCount = cardsDraft.filter((card) => card.known).length;
+  // Progress stats
+  const dueCount = selected?.due_count ?? 0;
+  const overdueCount = selected?.overdue_count ?? 0;
+  const learnedCount = selected?.learned_count ?? 0;
+  const learningCount = selected?.learning_count ?? 0;
+  const reviewAccuracy = selected?.review_accuracy ?? 0;
+  const nextReviewDate = selected?.next_review_date
+    ? new Date(selected.next_review_date).toLocaleDateString()
+    : "—";
 
   return (
     <RequireAuth>
@@ -241,21 +314,24 @@ export default function FlashcardsPage() {
                 </p>
               </div>
             </div>
-            {documentsError ? (
-              <div className="mt-4">
-                <StudyError message={documentsError} />
+            {documents.length === 0 ? (
+              <div className="mt-4 rounded-lg border border-dashed border-border bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
+                No syllabus uploaded yet.{" "}
+                <a href="/dashboard/create" className="font-semibold text-foreground underline">
+                  Upload one in the Exam workspace
+                </a>{" "}
+                — STUDY reuses the same extracted units.
               </div>
-            ) : documentsLoading ? (
-              <StudyLoading label="Loading syllabus files…" />
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <StudyDocumentSelect
+                <SyllabusTopicSelector
                   documents={documents}
-                  value={activeDocumentId}
-                  onChange={(id) => {
-                    setDocumentId(id);
-                    setScope(emptyScope());
-                  }}
+                  value={scope}
+                  onChange={setScope}
+                  documentId={documentId || undefined}
+                  onDocumentChange={setDocument}
+                  label="Syllabus"
+                  showScopeSelector={true}
                 />
                 <StudyField label="Deck title">
                   <input
@@ -276,13 +352,31 @@ export default function FlashcardsPage() {
                     onChange={(event) => setCardCount(Number(event.target.value))}
                   />
                 </StudyField>
-                <div className="lg:col-span-2">
-                  <UnitScopePicker
-                    document={selectedDocument}
-                    value={scope}
-                    onChange={setScope}
-                  />
-                </div>
+                <StudyField label="Difficulty">
+                  <select
+                    className={studyInputClass}
+                    value={difficulty}
+                    onChange={(event) => setDifficulty(event.target.value as FlashcardDifficulty)}
+                  >
+                    <option value="Easy">Easy</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Hard">Hard</option>
+                    <option value="Mixed">Mixed</option>
+                  </select>
+                </StudyField>
+                <StudyField label="Card type">
+                  <select
+                    className={studyInputClass}
+                    value={cardType}
+                    onChange={(event) => setCardType(event.target.value as FlashcardCardType)}
+                  >
+                    <option value="Definitions">Definitions</option>
+                    <option value="Concepts">Concepts</option>
+                    <option value="Important Questions">Important Questions</option>
+                    <option value="Examples">Examples</option>
+                    <option value="Mixed">Mixed</option>
+                  </select>
+                </StudyField>
                 <div className="lg:col-span-2">
                   <button type="submit" className={studyButtonClass} disabled={generating}>
                     {generating ? (
@@ -355,7 +449,7 @@ export default function FlashcardsPage() {
                     />
                   </StudyField>
                   <p className="mt-1 text-[11px] text-muted-foreground">
-                    {knownCount}/{cardsDraft.length} known · {selected.generation_source}
+                    {knownCount}/{cardsDraft.length} known · {bookmarkedCount} bookmarked · {selected.generation_source}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -374,6 +468,13 @@ export default function FlashcardsPage() {
                   </button>
                   <button
                     type="button"
+                    className={studySecondaryButtonClass}
+                    onClick={() => setShowProgress(!showProgress)}
+                  >
+                    {showProgress ? "Hide progress" : "Show progress"}
+                  </button>
+                  <button
+                    type="button"
                     className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
                     onClick={() => void handleDelete()}
                     aria-label="Delete deck"
@@ -384,6 +485,50 @@ export default function FlashcardsPage() {
                 </div>
               </div>
 
+              {/* Progress Bar */}
+              {showProgress && selected && (
+                <div className="mt-4 rounded-lg border border-border bg-muted/40 p-4">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+                    <ProgressStat
+                      label="Due"
+                      value={dueCount}
+                      color="blue"
+                      icon={<Layers className="h-3.5 w-3.5" />}
+                    />
+                    <ProgressStat
+                      label="Overdue"
+                      value={overdueCount}
+                      color="red"
+                      icon={<X className="h-3.5 w-3.5" />}
+                    />
+                    <ProgressStat
+                      label="Learning"
+                      value={learningCount}
+                      color="yellow"
+                      icon={<RotateCcw className="h-3.5 w-3.5" />}
+                    />
+                    <ProgressStat
+                      label="Learned"
+                      value={learnedCount}
+                      color="green"
+                      icon={<Check className="h-3.5 w-3.5" />}
+                    />
+                    <ProgressStat
+                      label="Accuracy"
+                      value={`${reviewAccuracy}%`}
+                      color="purple"
+                      icon={<Star className="h-3.5 w-3.5" />}
+                    />
+                    <ProgressStat
+                      label="Next review"
+                      value={nextReviewDate}
+                      color="gray"
+                      icon={<Bookmark className="h-3.5 w-3.5" />}
+                    />
+                  </div>
+                </div>
+              )}
+
               {currentCard ? (
                 <div className="mt-4 grid gap-3 lg:grid-cols-[1.1fr_.9fr]">
                   <div>
@@ -392,15 +537,20 @@ export default function FlashcardsPage() {
                       onClick={() => setFlipped((value) => !value)}
                       className="flex min-h-[230px] w-full flex-col justify-center rounded-lg border border-border bg-muted/40 p-6 text-center shadow-inner transition hover:border-foreground/25"
                     >
-                      <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-foreground">
-                        {flipped ? "Answer" : "Prompt"} · card {index + 1} of{" "}
-                        {cardsDraft.length}
-                      </span>
+                      <div className="flex items-center justify-center gap-2 mb-4">
+                        <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-foreground">
+                          {flipped ? "Answer" : "Prompt"} · card {index + 1} of{" "}
+                          {cardsDraft.length}
+                        </span>
+                        {currentCard.bookmarked && (
+                          <Star className="h-4 w-4 fill-yellow-400 text-yellow-400" />
+                        )}
+                      </div>
                       <span className="mt-4 whitespace-pre-wrap text-lg font-semibold leading-7 text-foreground">
                         {flipped ? currentCard.back : currentCard.front}
                       </span>
                       <span className="mt-4 inline-flex items-center justify-center gap-1 text-[11px] font-semibold text-muted-foreground">
-                        <RotateCcw className="h-3 w-3" /> Click to flip
+                        <RotateCcw className="h-3 w-3" /> Click to flip (Space)
                       </span>
                     </button>
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -415,24 +565,53 @@ export default function FlashcardsPage() {
                       >
                         <ArrowLeft className="h-3.5 w-3.5" /> Previous
                       </button>
-                      <div className="flex flex-wrap justify-center gap-2">
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs font-semibold text-foreground transition hover:bg-muted disabled:opacity-50"
-                          onClick={() => void handleReview(true)}
-                          disabled={reviewing}
-                        >
-                          <Check className="h-3.5 w-3.5" /> I know this
-                        </button>
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1.5 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10 disabled:opacity-50"
-                          onClick={() => void handleReview(false)}
-                          disabled={reviewing}
-                        >
-                          <X className="h-3.5 w-3.5" /> Review again
-                        </button>
-                      </div>
+                      
+                      {!flipped ? (
+                        <div className="flex flex-wrap justify-center gap-2">
+                          <kbd className="rounded border border-border bg-background px-2 py-1 text-[10px] font-mono">1</kbd>
+                          <span className="flex items-center text-xs text-muted-foreground">Again</span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap justify-center gap-1.5">
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10 disabled:opacity-50"
+                            onClick={() => void handleReview("Again")}
+                            disabled={reviewing}
+                            title="Again (1) - Complete blackout"
+                          >
+                            <X className="h-3.5 w-3.5" /> Again
+                          </button>
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-orange-500/20 bg-orange-500/5 px-3 py-2 text-xs font-medium text-orange-600 transition hover:bg-orange-500/10 disabled:opacity-50"
+                            onClick={() => void handleReview("Hard")}
+                            disabled={reviewing}
+                            title="Hard (2) - Difficult to recall"
+                          >
+                            <ArrowLeft className="h-3.5 w-3.5" /> Hard
+                          </button>
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/20 bg-blue-500/5 px-3 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-500/10 disabled:opacity-50"
+                            onClick={() => void handleReview("Good")}
+                            disabled={reviewing}
+                            title="Good (3) - Correct with effort"
+                          >
+                            <Check className="h-3.5 w-3.5" /> Good
+                          </button>
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-green-500/20 bg-green-500/5 px-3 py-2 text-xs font-medium text-green-600 transition hover:bg-green-500/10 disabled:opacity-50"
+                            onClick={() => void handleReview("Easy")}
+                            disabled={reviewing}
+                            title="Easy (4) - Perfect recall"
+                          >
+                            <Star className="h-3.5 w-3.5" /> Easy
+                          </button>
+                        </div>
+                      )}
+                      
                       <button
                         type="button"
                         className={studySecondaryButtonClass}
@@ -477,6 +656,21 @@ export default function FlashcardsPage() {
                       <button
                         type="button"
                         className={studySecondaryButtonClass}
+                        onClick={() => toggleBookmark(currentCard.id)}
+                      >
+                        {currentCard.bookmarked ? (
+                          <>
+                            <Star className="h-3.5 w-3.5 fill-yellow-400 text-yellow-400" /> Bookmarked
+                          </>
+                        ) : (
+                          <>
+                            <Bookmark className="h-3.5 w-3.5" /> Bookmark
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className={studySecondaryButtonClass}
                         onClick={() => {
                           const card: Flashcard = {
                             id: `custom-${Date.now().toString(36)}`,
@@ -486,6 +680,12 @@ export default function FlashcardsPage() {
                             origin: "source",
                             known: false,
                             last_reviewed_at: null,
+                            ease_factor: 2.5,
+                            interval: 0,
+                            due_date: null,
+                            reviews_count: 0,
+                            lapses: 0,
+                            bookmarked: false,
                           };
                           setCardsDraft((current) => [...current, card]);
                           setIndex(cardsDraft.length);
@@ -510,6 +710,13 @@ export default function FlashcardsPage() {
                     </div>
                     <p className="mt-2 text-[11px] leading-5 text-muted-foreground">
                       Source: {currentCard.source || "not recorded"}
+                      {currentCard.reviews_count > 0 && (
+                        <>
+                          · Reviews: {currentCard.reviews_count}
+                          · Interval: {currentCard.interval}d
+                          · Ease: {currentCard.ease_factor.toFixed(2)}
+                        </>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -526,5 +733,33 @@ export default function FlashcardsPage() {
         </div>
       </DashboardShell>
     </RequireAuth>
+  );
+}
+
+function ProgressStat({
+  label,
+  value,
+  color,
+  icon,
+}: {
+  label: string;
+  value: string | number;
+  color: "blue" | "red" | "yellow" | "green" | "purple" | "gray";
+  icon: React.ReactNode;
+}) {
+  const colors: Record<string, string> = {
+    blue: "bg-blue-500 text-white",
+    red: "bg-red-500 text-white",
+    yellow: "bg-yellow-500 text-white",
+    green: "bg-green-500 text-white",
+    purple: "bg-purple-500 text-white",
+    gray: "bg-gray-500 text-white",
+  };
+  return (
+    <div className="flex flex-col items-center gap-1.5 p-3 rounded-lg border border-border bg-card">
+      <div className={`rounded-full p-2 ${colors[color]}`}>{icon}</div>
+      <div className="text-2xl font-semibold text-foreground">{value}</div>
+      <div className="text-[10px] font-medium uppercase tracking-[0.1em] text-muted-foreground">{label}</div>
+    </div>
   );
 }

@@ -8,12 +8,15 @@ import {
   Loader2,
   Minus,
   Plus,
+  RotateCcw,
   Save,
   Trash2,
   ZoomIn,
   ZoomOut,
+  Maximize,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";import type { MindMap, MindMapNode } from "@/lib/types";
+import { useMemo, useRef, useState } from "react";
+import type { MindMap, MindMapNode } from "@/lib/types";
 import { studyButtonClass, studySecondaryButtonClass } from "@/components/StudyUi";
 
 const NODE_WIDTH = 210;
@@ -59,12 +62,16 @@ export function MindMapCanvas({
   onSave,
   onExport,
   onDelete,
+  onRegenerate,
+  regenerating = false,
 }: {
   map: MindMap;
   saving: boolean;
   onSave: (input: { title: string; nodes: MindMapNode[] }) => Promise<void>;
   onExport: () => void;
   onDelete: () => void;
+  onRegenerate?: () => Promise<void>;
+  regenerating?: boolean;
 }) {
   const [nodes, setNodes] = useState<MindMapNode[]>(map.nodes);
   const [title, setTitle] = useState(map.title);
@@ -80,6 +87,7 @@ export function MindMapCanvas({
     moved: boolean;
   } | null>(null);
   const suppressClick = useRef(false);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   const visibleNodes = useMemo(() => {
     const hidden = hiddenByCollapse(nodes);
@@ -209,6 +217,18 @@ export function MindMapCanvas({
     setDirty(false);
   }
 
+  function fitToScreen() {
+    if (!containerRef.current) return;
+    const container = containerRef.current;
+    const containerWidth = container.clientWidth;
+    const containerHeight = container.clientHeight - 200; // Account for toolbar
+    if (canvasWidth === 0 || canvasHeight === 0) return;
+    const scaleX = containerWidth / canvasWidth;
+    const scaleY = containerHeight / canvasHeight;
+    const newZoom = Math.min(scaleX, scaleY, 1.6);
+    setZoom(Math.max(0.3, newZoom));
+  }
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -248,7 +268,30 @@ export function MindMapCanvas({
             >
               <ZoomIn className="h-4 w-4" />
             </button>
+            <button
+              type="button"
+              className="rounded-md p-1.5 text-muted-foreground hover:bg-muted"
+              onClick={fitToScreen}
+              aria-label="Fit to screen"
+              title="Fit to screen"
+            >
+              <Maximize className="h-4 w-4" />
+            </button>
           </div>
+          <button
+            type="button"
+            className={studySecondaryButtonClass}
+            onClick={onRegenerate}
+            disabled={regenerating}
+            title="Regenerate mind map with AI"
+          >
+            {regenerating ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <RotateCcw className="h-4 w-4" />
+            )}
+            Regenerate
+          </button>
           <button
             type="button"
             className={studyButtonClass}
@@ -275,7 +318,7 @@ export function MindMapCanvas({
         </div>
       </div>
 
-      <div className="overflow-auto rounded-lg border border-border bg-muted/40">
+      <div ref={containerRef} className="overflow-auto rounded-lg border border-border bg-muted/40">
         <div
           className="relative"
           style={{

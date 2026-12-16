@@ -40,6 +40,8 @@ from study_schemas import (
     FlashcardDeckOut,
     FlashcardGenerateRequest,
     FlashcardReviewRequest,
+    FlashcardEnhancedAIDraft,
+    MindMapAIDraft,
     MindMapGenerateRequest,
     MindMapNode,
     MindMapOut,
@@ -50,6 +52,7 @@ from study_schemas import (
     PracticeQuizOut,
     QuizAttemptCreateRequest,
     QuizAttemptOut,
+    QuizEnhancedAIDraft,
     QuizGenerateRequest,
     QuizQuestion,
     QuizResultItem,
@@ -78,6 +81,9 @@ from study_schemas import (
     TimeAllocationItem,
     TimeAllocationOut,
     TimeAllocationUpdateRequest,
+    QuizEnhancedAIDraft,
+    FlashcardEnhancedAIDraft,
+    MindMapAIDraft,
 )
 
 PRIORITY_WEIGHT = {"High": 3.0, "Medium": 2.0, "Low": 1.4}
@@ -737,6 +743,68 @@ def _mind_map_nodes(leaves: Sequence[StudyLeaf]) -> list[MindMapNode]:
     return nodes
 
 
+def _convert_ai_mindmap_to_nodes(
+    draft: MindMapAIDraft, leaves: Sequence[StudyLeaf]
+) -> list[MindMapNode]:
+    """Convert AI mind map draft to MindMapNode list with positions."""
+    nodes: list[MindMapNode] = []
+    node_id_counter = 0
+
+    def next_id(prefix: str) -> str:
+        nonlocal node_id_counter
+        node_id_counter += 1
+        return f"{prefix}-{node_id_counter}"
+
+    # Central topic node
+    central_id = next_id("central")
+    nodes.append(
+        MindMapNode(
+            id=central_id,
+            parentId=None,
+            label=draft.central_topic,
+            type="unit",  # Using unit type for central node styling
+            unit_number=None,
+            topic_title=None,
+            position={"x": 400, "y": 200},
+        )
+    )
+
+    # Main concepts as first-level branches
+    y_offset = 100
+    for concept_index, concept in enumerate(draft.main_concepts):
+        concept_id = next_id("concept")
+        concept_y = y_offset + concept_index * 180
+        nodes.append(
+            MindMapNode(
+                id=concept_id,
+                parentId=central_id,
+                label=concept.get("label", f"Concept {concept_index + 1}"),
+                type="topic",
+                unit_number=concept.get("unit_number"),
+                topic_title=concept.get("topic_title"),
+                position={"x": 100, "y": concept_y},
+            )
+        )
+
+        # Subtopics/children
+        children = concept.get("children", [])
+        for child_index, child in enumerate(children):
+            child_id = next_id("child")
+            nodes.append(
+                MindMapNode(
+                    id=child_id,
+                    parentId=concept_id,
+                    label=child.get("label", f"Subtopic {child_index + 1}"),
+                    type="subtopic",
+                    unit_number=child.get("unit_number"),
+                    topic_title=child.get("topic_title"),
+                    position={"x": 500, "y": concept_y - 60 + child_index * 40},
+                )
+            )
+
+    return nodes
+
+
 async def create_mind_map(
     session: AsyncSession,
     teacher_id: uuid.UUID,
@@ -744,11 +812,56 @@ async def create_mind_map(
 ) -> MindMapOut:
     document = await load_study_document(session, payload.document_id, teacher_id)
     leaves = resolve_scope(document, payload.scope)
+
+    # Build context for AI generation
+    topic_summaries = "\n".join(
+        f"Unit {leaf.unit_number} ({leaf.unit_title}): {leaf.topic_title}"
+        for leaf in leaves[:30]
+    )
+    source_excerpts = study_ai.select_context("\n\n".join(leaf.unit_content for leaf in leaves[:5])[:12000])
+
+    # Generate mind map using AI with structured prompt
+    draft = await study_ai.generate_structured(
+        schema=MindMapAIDraft,
+        system=(
+            "You are an expert at creating structured educational mind maps from syllabus content. "
+            "Create a hierarchical mind map with a central topic, main concepts, subtopics, "
+            "definitions, keywords, examples, and relationships. "
+            "The map type determines the layout structure: "
+            "'Radial' = central topic with radiating branches, "
+            "'Tree' = top-down hierarchical tree, "
+            "'Hierarchical' = multi-level nested hierarchy. "
+            "Detail level controls depth: "
+            "'Basic' = main topics only, "
+            "'Intermediate' = topics + subtopics + key points, "
+            "'Advanced' = full depth with definitions, examples, relationships, applications. "
+            "Use ONLY the supplied syllabus content. Never invent topics. Return valid JSON only."
+        ),
+        human=(
+            f"Create a {payload.map_type} mind map with {payload.detail_level} detail level "
+            f"for these syllabus topics:\n{topic_summaries}\n\n"
+            f"SOURCE EXCERPTS:\n<source>\n{source_excerpts}\n</source>\n\n"
+            f"Return JSON with: "
+            f"central_topic (string), "
+            f"main_concepts (array of objects with: label, type, definition, keywords, examples, relationships, applications, children)"
+        ),
+        purpose=f"STUDY mind map generation ({payload.map_type}, {payload.detail_level})",
+    )
+
+    if draft is not None:
+        # Convert AI draft to MindMapNode structure
+        nodes = _convert_ai_mindmap_to_nodes(draft, leaves)
+        generation_source = "ai-assisted"
+    else:
+        # Fallback to deterministic generation
+        nodes = _mind_map_nodes(leaves)
+        generation_source = "study-engine"
+
     mind_map = MindMap(
         teacher_id=teacher_id,
         document_id=document.id,
         title=payload.title.strip(),
-        nodes=[node.model_dump(mode="json") for node in _mind_map_nodes(leaves)],
+        nodes=[node.model_dump(mode="json") for node in nodes],
     )
     session.add(mind_map)
     await session.commit()
@@ -1689,8 +1802,120 @@ async def delete_note(
 # ---------------------------------------------------------------------------
 
 
+def _sm2_update(card: Flashcard, rating: str) -> Flashcard:
+    """Update card using SM-2 algorithm based on rating (Again, Hard, Good, Easy)."""
+    now = datetime.now(timezone.utc).date()
+    
+    if rating == "Again":
+        # Reset: card was forgotten
+        card.ease_factor = max(1.3, card.ease_factor - 0.2)
+        card.interval = 0
+        card.lapses += 1
+        card.due_date = now
+        card.known = False
+    elif rating == "Hard":
+        # Hard: slightly increase ease factor, short interval
+        card.ease_factor = max(1.3, card.ease_factor - 0.15)
+        if card.interval == 0:
+            card.interval = 1
+        elif card.interval == 1:
+            card.interval = 6
+        else:
+            card.interval = max(1, int(card.interval * 1.2))
+        card.due_date = now + timedelta(days=card.interval)
+        card.known = False
+    elif rating == "Good":
+        # Good: normal progression
+        if card.interval == 0:
+            card.interval = 1
+        elif card.interval == 1:
+            card.interval = 6
+        else:
+            card.interval = max(1, int(card.interval * card.ease_factor))
+        card.due_date = now + timedelta(days=card.interval)
+        card.known = True
+    elif rating == "Easy":
+        # Easy: bigger interval jump
+        card.ease_factor = card.ease_factor + 0.15
+        if card.interval == 0:
+            card.interval = 4
+        elif card.interval == 1:
+            card.interval = 10
+        else:
+            card.interval = max(1, int(card.interval * card.ease_factor * 1.3))
+        card.due_date = now + timedelta(days=card.interval)
+        card.known = True
+    
+    card.reviews_count += 1
+    card.last_reviewed_at = datetime.now(timezone.utc)
+    return card
+
+
+def _compute_learning_progress(cards: list[Flashcard]) -> dict:
+    """Compute learning progress statistics for a deck."""
+    if not cards:
+        return {
+            "due_count": 0,
+            "overdue_count": 0,
+            "learned_count": 0,
+            "learning_count": 0,
+            "review_accuracy": 0.0,
+            "next_review_date": None,
+        }
+    
+    now = datetime.now(timezone.utc).date()
+    due_count = 0
+    overdue_count = 0
+    learned_count = 0
+    learning_count = 0
+    total_reviews = 0
+    correct_reviews = 0
+    
+    next_due = None
+    
+    for card in cards:
+        if card.due_date is None:
+            # New card, never reviewed
+            learning_count += 1
+            if next_due is None or (next_due is not None and now < next_due):
+                next_due = now
+        elif card.due_date <= now:
+            if card.known:
+                due_count += 1
+            else:
+                overdue_count += 1
+            if next_due is None or card.due_date < next_due:
+                next_due = card.due_date
+        else:
+            # Future due date
+            if card.known:
+                learned_count += 1
+            else:
+                learning_count += 1
+            if next_due is None or card.due_date < next_due:
+                next_due = card.due_date
+        
+        # Accuracy calculation (Good + Easy ratings are "correct")
+        if card.reviews_count > 0:
+            # Estimate: known cards after review = correct, lapses = incorrect
+            total_reviews += card.reviews_count
+            correct_reviews += card.reviews_count - card.lapses
+    
+    review_accuracy = (correct_reviews / total_reviews * 100) if total_reviews > 0 else 0.0
+    
+    return {
+        "due_count": due_count,
+        "overdue_count": overdue_count,
+        "learned_count": learned_count,
+        "learning_count": learning_count,
+        "review_accuracy": round(review_accuracy, 1),
+        "next_review_date": next_due,
+    }
+
+
 def _flashcard_out(row: FlashcardDeck) -> FlashcardDeckOut:
     cards = [Flashcard.model_validate(card) for card in row.cards or []]
+    progress = _compute_learning_progress(cards)
     return FlashcardDeckOut(
         id=row.id,
         document_id=row.document_id,
@@ -1701,6 +1926,12 @@ def _flashcard_out(row: FlashcardDeck) -> FlashcardDeckOut:
         generation_source=row.generation_source,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        due_count=progress["due_count"],
+        overdue_count=progress["overdue_count"],
+        learned_count=progress["learned_count"],
+        learning_count=progress["learning_count"],
+        review_accuracy=progress["review_accuracy"],
+        next_review_date=progress["next_review_date"],
     )
 
 
@@ -1753,13 +1984,32 @@ async def create_flashcards(
     leaves = resolve_scope(document, payload.scope)
     cards = _deterministic_flashcards(leaves, payload.card_count)
     generation_source = "study-engine"
+
+    # Build enhanced prompt based on difficulty and card type
+    difficulty_guidance = {
+        "Easy": "Focus on basic definitions, simple recall, and fundamental concepts.",
+        "Medium": "Mix of definitions, concept explanations, and application questions.",
+        "Hard": "Complex analysis, synthesis, evaluation questions, and multi-step reasoning.",
+        "Mixed": "Balanced mix of easy, medium, and hard questions.",
+    }
+    card_type_guidance = {
+        "Definitions": "Create flashcards asking for precise definitions of key terms.",
+        "Concepts": "Create flashcards testing understanding of core concepts and principles.",
+        "Important Questions": "Create flashcards with important exam-style questions and answers.",
+        "Examples": "Create flashcards asking for examples, applications, or illustrations of concepts.",
+        "Mixed": "Create a varied mix of definition, concept, question, and example cards.",
+    }
+
     draft = await study_ai.generate_structured(
-        schema=FlashcardAIDraft,
+        schema=FlashcardEnhancedAIDraft,
         system=(
-            "Create concise study flashcards from a university syllabus. Use only "
-            "the supplied unit/topic structure and source excerpts. Do not invent "
-            "facts. Return JSON with a cards array of objects containing front, back "
-            "and source. Keep fronts as one clear question."
+            "Create high-quality study flashcards from a university syllabus. "
+            f"Difficulty: {payload.difficulty} - {difficulty_guidance.get(payload.difficulty, '')} "
+            f"Card type: {payload.card_type} - {card_type_guidance.get(payload.card_type, '')} "
+            "Use only the supplied unit/topic structure and source excerpts. Do not invent facts. "
+            "Return JSON with a cards array of objects containing front, back, and source. "
+            "Keep fronts as one clear, unambiguous question. Ensure backs are comprehensive but concise. "
+            "Avoid duplicate questions. Vary question styles based on card type."
         ),
         human=(
             f"Create {payload.card_count} flashcards for these selected topics:\n"
@@ -1767,10 +2017,11 @@ async def create_flashcards(
                 f"Unit {leaf.unit_number} ({leaf.unit_title}) · {leaf.topic_title}"
                 for leaf in leaves[:30]
             )
-            + "\n\nSOURCE EXCERPTS:\n"
+            + f"\n\nDifficulty: {payload.difficulty}\nCard Type: {payload.card_type}\n\n"
+            + "SOURCE EXCERPTS:\n"
             + study_ai.select_context("\n\n".join(leaf.unit_content for leaf in leaves[:5])[:12000])
         ),
-        purpose="STUDY flashcard generation",
+        purpose=f"STUDY flashcard generation ({payload.difficulty}, {payload.card_type})",
     )
     if draft is not None:
         ai_cards: list[Flashcard] = []
@@ -1862,8 +2113,11 @@ async def review_flashcard(
     target = next((card for card in cards if card.id == card_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Flashcard not found")
-    target.known = payload.known
-    target.last_reviewed_at = datetime.now(timezone.utc)
+    
+    # Apply SM-2 algorithm based on rating (handles legacy 'known' field)
+    rating = payload.get_rating()
+    updated_card = _sm2_update(target, rating)
+    
     deck.cards = [card.model_dump(mode="json") for card in cards]
     await session.commit()
     await session.refresh(deck)
@@ -1892,6 +2146,8 @@ def _quiz_out(row: PracticeQuiz) -> PracticeQuizOut:
         title=row.title,
         questions=[QuizQuestion.model_validate(item) for item in row.questions or []],
         generation_source=row.generation_source,
+        quiz_mode=row.quiz_mode,
+        timer_seconds=row.timer_seconds,
         created_at=row.created_at,
     )
 
@@ -1976,24 +2232,49 @@ async def create_quiz(
     leaves = resolve_scope(document, payload.scope)
     questions = _deterministic_quiz(document, leaves, payload.question_count)
     generation_source = "study-engine"
+
+    # Build enhanced prompt based on question type, difficulty, quiz mode
+    question_type_guidance = {
+        "Multiple Choice Questions": "Create multiple choice questions with exactly 4 options (A, B, C, D).",
+        "True or False": "Create true/false questions with options ['True', 'False', 'Cannot be determined', 'Not in syllabus'].",
+        "Fill in the Blanks": "Create fill-in-the-blank questions with 4 completion options.",
+        "Mixed": "Create a varied mix of MCQ, true/false, and fill-in-the-blank questions.",
+    }
+    difficulty_guidance = {
+        "Easy": "Focus on basic recall, definitions, and straightforward facts.",
+        "Medium": "Mix of recall, comprehension, and application questions.",
+        "Hard": "Complex analysis, synthesis, evaluation, and multi-step reasoning.",
+        "Mixed": "Balanced mix of easy, medium, and hard questions.",
+    }
+    quiz_mode_guidance = {
+        "Practice Mode": "Questions should include detailed explanations for learning.",
+        "Exam Mode": "Questions should be exam-standard with concise explanations.",
+    }
+
     draft = await study_ai.generate_structured(
-        schema=PracticeQuizAIDraft,
+        schema=QuizEnhancedAIDraft,
         system=(
-            "Create a topic-wise MCQ practice quiz from the supplied syllabus. "
-            "Every question must have exactly four distinct options, one correct "
-            "option A/B/C/D, a short explanation and the source unit number. Do not "
-            "confuse this with an examination paper. Return JSON only."
+            "Create a high-quality practice quiz from a university syllabus. "
+            f"Question type: {payload.question_type} - {question_type_guidance.get(payload.question_type, '')} "
+            f"Difficulty: {payload.difficulty} - {difficulty_guidance.get(payload.difficulty, '')} "
+            f"Quiz mode: {payload.quiz_mode} - {quiz_mode_guidance.get(payload.quiz_mode, '')} "
+            "Every question must have exactly four distinct options, one correct option A/B/C/D, "
+            "a short explanation, and the source unit number. "
+            "For True/False: use options like ['True', 'False', 'Cannot be determined', 'Not in syllabus']. "
+            "For Fill in the Blanks: provide 4 completion options. "
+            "Do not invent facts. Use only supplied syllabus content. Return valid JSON only."
         ),
         human=(
-            f"Create {payload.question_count} MCQs for these topics:\n"
+            f"Create {payload.question_count} questions for these topics:\n"
             + "\n".join(
                 f"Unit {leaf.unit_number} · {leaf.topic_title}"
                 for leaf in leaves[:40]
             )
-            + "\n\nSOURCE:\n"
+            + f"\n\nQuestion Type: {payload.question_type}\nDifficulty: {payload.difficulty}\nQuiz Mode: {payload.quiz_mode}\n\n"
+            + "SOURCE:\n"
             + study_ai.select_context("\n\n".join(leaf.unit_content for leaf in leaves[:4])[:12000])
         ),
-        purpose="STUDY practice quiz generation",
+        purpose=f"STUDY quiz generation ({payload.question_type}, {payload.difficulty}, {payload.quiz_mode})",
     )
     if draft is not None:
         ai_questions: list[QuizQuestion] = []
@@ -2032,12 +2313,24 @@ async def create_quiz(
         if ai_questions:
             questions = ai_questions
             generation_source = "ai-assisted"
+    # Convert timer string to seconds
+    timer_map = {
+        "No Timer": None,
+        "5 Minutes": 300,
+        "10 Minutes": 600,
+        "15 Minutes": 900,
+        "30 Minutes": 1800,
+    }
+    timer_seconds = timer_map.get(payload.timer)
+
     row = PracticeQuiz(
         teacher_id=teacher_id,
         document_id=document.id,
         title=payload.title.strip(),
         questions=[question.model_dump(mode="json") for question in questions],
         generation_source=generation_source,
+        quiz_mode=payload.quiz_mode,
+        timer_seconds=timer_seconds,
     )
     session.add(row)
     await session.commit()
@@ -2090,6 +2383,8 @@ async def submit_quiz_attempt(
     )
     questions = [QuizQuestion.model_validate(item) for item in quiz.questions or []]
     answers = {key: value for key, value in payload.answers.items()}
+    marked_for_review = payload.marked_for_review or []
+    time_taken = payload.time_taken_seconds
     results: list[QuizResultItem] = []
     score = 0
     for question in questions:
@@ -2113,6 +2408,8 @@ async def submit_quiz_attempt(
         answers=answers,
         score=score,
         total=total,
+        time_taken_seconds=time_taken,
+        marked_for_review=marked_for_review,
     )
     session.add(attempt)
     await session.commit()
@@ -2126,6 +2423,8 @@ async def submit_quiz_attempt(
         answers=answers,
         results=results,
         submitted_at=attempt.submitted_at,
+        time_taken_seconds=attempt.time_taken_seconds,
+        marked_for_review=attempt.marked_for_review,
     )
 
 
@@ -2168,6 +2467,8 @@ async def list_quiz_attempts(
                 answers=row.answers or {},
                 results=results,
                 submitted_at=row.submitted_at,
+                time_taken_seconds=row.time_taken_seconds,
+                marked_for_review=row.marked_for_review,
             )
         )
     return output

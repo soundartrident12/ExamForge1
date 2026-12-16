@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -135,10 +135,16 @@ class MindMapNode(BaseModel):
     collapsed: bool = False
 
 
+MindMapType = Literal["Radial", "Tree", "Hierarchical"]
+MindMapDetailLevel = Literal["Basic", "Intermediate", "Advanced"]
+
+
 class MindMapGenerateRequest(BaseModel):
     document_id: uuid.UUID
     title: str = Field(min_length=1, max_length=160)
     scope: StudyScope = Field(default_factory=StudyScope)
+    map_type: MindMapType = "Hierarchical"
+    detail_level: MindMapDetailLevel = "Intermediate"
 
 
 class MindMapUpdateRequest(BaseModel):
@@ -378,11 +384,20 @@ class StudyNoteOut(BaseModel):
     updated_at: datetime
 
 
+FlashcardDifficulty = Literal["Easy", "Medium", "Hard", "Mixed"]
+FlashcardCardType = Literal["Definitions", "Concepts", "Important Questions", "Examples", "Mixed"]
+
+
 class FlashcardGenerateRequest(BaseModel):
     document_id: uuid.UUID
     title: str = Field(min_length=1, max_length=160)
     scope: StudyScope = Field(default_factory=StudyScope)
     card_count: int = Field(default=12, ge=1, le=60)
+    difficulty: FlashcardDifficulty = "Mixed"
+    card_type: FlashcardCardType = "Mixed"
+
+
+FlashcardRating = Literal["Again", "Hard", "Good", "Easy"]
 
 
 class Flashcard(BaseModel):
@@ -393,6 +408,13 @@ class Flashcard(BaseModel):
     origin: Literal["source", "generated"] = "generated"
     known: bool = False
     last_reviewed_at: datetime | None = None
+    # Spaced repetition fields (SM-2 algorithm)
+    ease_factor: float = Field(default=2.5, ge=1.3)
+    interval: int = Field(default=0, ge=0)  # days
+    due_date: date | None = None
+    reviews_count: int = Field(default=0, ge=0)
+    lapses: int = Field(default=0, ge=0)
+    bookmarked: bool = False
 
 
 class FlashcardDeckUpdateRequest(BaseModel):
@@ -407,7 +429,26 @@ class FlashcardDeckUpdateRequest(BaseModel):
 
 
 class FlashcardReviewRequest(BaseModel):
-    known: bool
+    rating: Optional[FlashcardRating] = None
+    known: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def _validate_one_present(self) -> FlashcardReviewRequest:
+        if self.rating is None and self.known is None:
+            raise ValueError("Provide either 'rating' (Again/Hard/Good/Easy) or 'known' (true/false).")
+        if self.rating is not None and self.known is not None:
+            raise ValueError("Provide only one of 'rating' or 'known', not both.")
+        return self
+
+    def get_rating(self) -> FlashcardRating:
+        """Get the rating, converting from legacy 'known' if needed."""
+        if self.rating is not None:
+            return self.rating
+        # Legacy: known=True -> "Good", known=False -> "Again"
+        return "Good" if self.known else "Again"
+
+
+FlashcardReviewRequest.model_rebuild()
 
 
 class FlashcardDeckOut(BaseModel):
@@ -420,6 +461,19 @@ class FlashcardDeckOut(BaseModel):
     generation_source: str
     created_at: datetime
     updated_at: datetime
+    # Learning progress
+    due_count: int = 0
+    overdue_count: int = 0
+    learned_count: int = 0
+    learning_count: int = 0
+    review_accuracy: float = 0.0
+    next_review_date: date | None = None
+
+
+QuizQuestionType = Literal["Multiple Choice Questions", "True or False", "Fill in the Blanks", "Mixed"]
+QuizDifficulty = Literal["Easy", "Medium", "Hard", "Mixed"]
+QuizMode = Literal["Practice Mode", "Exam Mode"]
+QuizTimer = Literal["No Timer", "5 Minutes", "10 Minutes", "15 Minutes", "30 Minutes"]
 
 
 class QuizGenerateRequest(BaseModel):
@@ -427,6 +481,10 @@ class QuizGenerateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     scope: StudyScope = Field(default_factory=StudyScope)
     question_count: int = Field(default=10, ge=1, le=30)
+    question_type: QuizQuestionType = "Multiple Choice Questions"
+    difficulty: QuizDifficulty = "Mixed"
+    quiz_mode: QuizMode = "Practice Mode"
+    timer: QuizTimer = "No Timer"
 
 
 class QuizQuestion(BaseModel):
@@ -445,11 +503,15 @@ class PracticeQuizOut(BaseModel):
     title: str
     questions: list[QuizQuestion]
     generation_source: str
+    quiz_mode: str = "Practice Mode"
+    timer_seconds: int | None = None
     created_at: datetime
 
 
 class QuizAttemptCreateRequest(BaseModel):
     answers: dict[str, str] = Field(default_factory=dict)
+    time_taken_seconds: int | None = None
+    marked_for_review: list[str] = Field(default_factory=list)
 
     @field_validator("answers")
     @classmethod
@@ -478,6 +540,8 @@ class QuizAttemptOut(BaseModel):
     answers: dict[str, str]
     results: list[QuizResultItem]
     submitted_at: datetime
+    time_taken_seconds: int | None = None
+    marked_for_review: list[str] = Field(default_factory=list)
 
 
 class StudyProgressOut(BaseModel):
@@ -537,6 +601,25 @@ class FlashcardAIDraft(BaseModel):
 
 
 class PracticeQuizAIDraft(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    questions: list[dict[str, Any]] = Field(min_length=1, max_length=30)
+
+
+class MindMapAIDraft(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    central_topic: str = Field(min_length=1, max_length=200)
+    main_concepts: list[dict[str, Any]] = Field(min_length=1, max_length=20)
+
+
+class FlashcardEnhancedAIDraft(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    cards: list[dict[str, str]] = Field(min_length=1, max_length=60)
+
+
+class QuizEnhancedAIDraft(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     questions: list[dict[str, Any]] = Field(min_length=1, max_length=30)

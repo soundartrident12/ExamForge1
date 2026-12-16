@@ -2,7 +2,6 @@
 
 import { motion, useReducedMotion, type Variants } from "framer-motion";
 import {
-  ArrowDown,
   ArrowRight,
   BookOpen,
   BookOpenCheck,
@@ -21,7 +20,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   UploadCloud,
-  UserRound,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -441,14 +439,13 @@ function Hero() {
             variants={reduceMotion ? undefined : fadeUp}
             className="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center"
           >
-            <a href="#products" className={PRIMARY_BUTTON}>
-              Explore ExamForge
-              <ArrowDown className="h-4 w-4 transition-transform group-hover:translate-y-0.5" />
-            </a>
-            <Link href="/login" className={SECONDARY_BUTTON}>
-              <UserRound className="h-4 w-4" />
-              Teacher Login
+            <Link href="/login" className={PRIMARY_BUTTON}>
+              Get Started
+              <ArrowRight className="h-4 w-4" />
             </Link>
+            <a href="#features" className={SECONDARY_BUTTON}>
+              Explore Features
+            </a>
           </motion.div>
 
           <motion.div
@@ -814,17 +811,11 @@ function FinalCta({ signedIn }: { signedIn: boolean }) {
               </p>
               <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
                 <Link
-                  href={signedIn ? "/dashboard" : "/login?next=/dashboard"}
+                  href="/login"
                   className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#a3a3a3] px-6 py-3.5 text-sm font-semibold text-[#0a0a0a] shadow-[0_18px_40px_-18px_rgba(244,180,94,.7)] transition hover:bg-[#FFD08A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a3a3a3] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0a0a] sm:w-auto"
                 >
-                  {signedIn ? "Open Workspace" : "Get Started"}
+                  {signedIn ? "My Workspace" : "Get Started"}
                   <ArrowRight className="h-4 w-4" />
-                </Link>
-                <Link
-                  href="/study"
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-full border border-white/15 bg-white/5 px-6 py-3.5 text-sm font-semibold text-[#fafafa] transition hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a3a3a3] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0a0a] sm:w-auto"
-                >
-                  Explore STUDY
                 </Link>
               </div>
               <p className="mt-5 inline-flex items-center gap-2 text-xs text-[#a3a3a3]">

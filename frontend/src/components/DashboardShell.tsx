@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Timer,
   TrendingUp,
   UserRound,
@@ -69,6 +70,7 @@ const STUDY_NAV: NavGroup[] = [
   {
     label: "Overview",
     items: [
+      { href: "/workspace", label: "AI workspace", icon: Sparkles },
       { href: "/study", label: "Study overview", icon: GraduationCap, exact: true },
     ],
   },
@@ -240,14 +242,18 @@ export function DashboardShell({
   title,
   description,
   actions,
+  flush = false,
 }: {
   children: ReactNode;
   title?: string;
   description?: string;
   actions?: ReactNode;
+  /** Remove the centered content frame so a full-height workspace can fill the viewport. */
+  flush?: boolean;
 }) {
   const pathname = usePathname();
-  const isStudy = pathname.startsWith("/study");
+  const isStudy =
+    pathname.startsWith("/study") || pathname.startsWith("/workspace");
   const groups = isStudy ? STUDY_NAV : EXAM_NAV;
   const allItems = groups.flatMap((group) => group.items);
   const currentItem = allItems.find((item) => isActivePath(pathname, item));
@@ -354,9 +360,12 @@ export function DashboardShell({
           </div>
         </header>
 
-        <main className="flex-1">
-          <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-            {title ? (
+        <main className={cn("flex-1", flush && "min-h-0")}>
+          {flush ? (
+            children
+          ) : (
+            <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+              {title ? (
               <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                 <div className="min-w-0">
                   <h1 className="type-page-title text-foreground">{title}</h1>
@@ -375,6 +384,7 @@ export function DashboardShell({
             ) : null}
             {children}
           </div>
+          )}
         </main>
       </div>
 

@@ -80,7 +80,7 @@ export function HeaderAuth() {
         <DropdownMenuItem
           variant="destructive"
           onSelect={() => {
-            void signOut().then(() => router.replace("/login"));
+            void signOut().then(() => router.replace("/"));
           }}
         >
           <LogOut />

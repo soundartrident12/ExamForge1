@@ -368,10 +368,15 @@ export interface MindMap {
   updated_at: string;
 }
 
+export type MindMapType = "Radial" | "Tree" | "Hierarchical";
+export type MindMapDetailLevel = "Basic" | "Intermediate" | "Advanced";
+
 export interface MindMapInput {
   document_id: string;
   title: string;
   scope: StudyScope;
+  map_type?: MindMapType;
+  detail_level?: MindMapDetailLevel;
 }
 
 export interface TimeAllocationItem {
@@ -510,6 +515,19 @@ export interface NoteInput {
   title?: string | null;
 }
 
+export type FlashcardDifficulty = "Easy" | "Medium" | "Hard" | "Mixed";
+export type FlashcardCardType = "Definitions" | "Concepts" | "Important Questions" | "Examples" | "Mixed";
+export type FlashcardRating = "Again" | "Hard" | "Good" | "Easy";
+
+export interface FlashcardGenerateRequest {
+  document_id: string;
+  title: string;
+  scope: StudyScope;
+  card_count: number;
+  difficulty?: FlashcardDifficulty;
+  card_type?: FlashcardCardType;
+}
+
 export interface Flashcard {
   id: string;
   front: string;
@@ -518,6 +536,17 @@ export interface Flashcard {
   origin: "source" | "generated";
   known: boolean;
   last_reviewed_at: string | null;
+  // Spaced repetition fields (SM-2 algorithm)
+  ease_factor: number;
+  interval: number;
+  due_date: string | null;
+  reviews_count: number;
+  lapses: number;
+  bookmarked: boolean;
+}
+
+export interface FlashcardReviewRequest {
+  rating: FlashcardRating;
 }
 
 export interface FlashcardDeck {
@@ -530,7 +559,19 @@ export interface FlashcardDeck {
   generation_source: string;
   created_at: string;
   updated_at: string;
+  // Learning progress
+  due_count: number;
+  overdue_count: number;
+  learned_count: number;
+  learning_count: number;
+  review_accuracy: number;
+  next_review_date: string | null;
 }
+
+export type QuizQuestionType = "Multiple Choice Questions" | "True or False" | "Fill in the Blanks" | "Mixed";
+export type QuizDifficulty = "Easy" | "Medium" | "Hard" | "Mixed";
+export type QuizMode = "Practice Mode" | "Exam Mode";
+export type QuizTimer = "No Timer" | "5 Minutes" | "10 Minutes" | "15 Minutes" | "30 Minutes";
 
 export interface QuizQuestion {
   id: string;
@@ -548,6 +589,8 @@ export interface PracticeQuiz {
   title: string;
   questions: QuizQuestion[];
   generation_source: string;
+  quiz_mode: string;
+  timer_seconds: number | null;
   created_at: string;
 }
 
@@ -568,6 +611,8 @@ export interface QuizAttempt {
   answers: Record<string, string>;
   results: QuizResultItem[];
   submitted_at: string;
+  time_taken_seconds: number | null;
+  marked_for_review: string[];
 }
 
 export interface StudyProgress {
@@ -601,4 +646,199 @@ export interface StudyDashboard {
   recent_decks: FlashcardDeck[];
   recent_quizzes: PracticeQuiz[];
   upcoming_tasks: StudyPlanTask[];
+}
+
+// ---------------------------------------------------------------------------
+// AI study workspace
+// ---------------------------------------------------------------------------
+
+export interface OutlineSubtopic {
+  id: string;
+  title: string;
+  page_start: number;
+  page_end: number;
+  page_match: "exact" | "approximate";
+}
+
+export interface OutlineTopic {
+  id: string;
+  title: string;
+  page_start: number;
+  page_end: number;
+  page_match: "exact" | "approximate";
+  subtopics: OutlineSubtopic[];
+}
+
+export interface OutlineUnit {
+  id: string;
+  unit_number: number;
+  title: string;
+  page_start: number;
+  page_end: number;
+  topics: OutlineTopic[];
+}
+
+export interface DocumentOutline {
+  document_id: string;
+  page_count: number;
+  units: OutlineUnit[];
+}
+
+export interface TutorCitation {
+  unit_number: number;
+  unit_title: string | null;
+  topic_title: string | null;
+  page_start: number | null;
+  page_end: number | null;
+}
+
+export interface TutorMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: TutorCitation[];
+  source: "ai" | "syllabus";
+  created_at: string;
+}
+
+export interface TutorThread {
+  id: string;
+  document_id: string;
+  title: string;
+  message_count: number;
+  scope: StudyScope;
+  messages: TutorMessage[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TutorThreadSummary {
+  id: string;
+  document_id: string;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TutorThreadPage {
+  items: TutorThreadSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AudioSegment {
+  heading: string;
+  script: string;
+  estimated_seconds: number;
+}
+
+export interface AudioLessonSummary {
+  id: string;
+  document_id: string;
+  title: string;
+  segment_count: number;
+  total_seconds: number;
+  source: "ai" | "syllabus";
+  created_at: string;
+}
+
+export interface AudioLesson extends AudioLessonSummary {
+  scope: StudyScope;
+  segments: AudioSegment[];
+}
+
+export interface AudioLessonPage {
+  items: AudioLessonSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface PresentationSlide {
+  title: string;
+  bullets: string[];
+  speaker_notes: string;
+}
+
+export interface PresentationSummary {
+  id: string;
+  document_id: string;
+  title: string;
+  slide_count: number;
+  source: "ai" | "syllabus";
+  created_at: string;
+}
+
+export interface PresentationDeck extends PresentationSummary {
+  scope: StudyScope;
+  slides: PresentationSlide[];
+}
+
+export interface PresentationPage {
+  items: PresentationSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+// ---------------------------------------------------------------------------
+// VIDEO GENERATION
+// ---------------------------------------------------------------------------
+
+export type VideoStatus =
+  | "queued"
+  | "analyzing"
+  | "scripting"
+  | "storyboarding"
+  | "generating_audio"
+  | "rendering_animations"
+  | "composing_video"
+  | "finalizing"
+  | "ready"
+  | "failed";
+
+export type VideoDuration = 120 | 300 | 600; // 2, 5, 10 minutes
+export type VideoLanguage = "English" | "Tamil";
+export type VideoVoice = "Male" | "Female";
+export type VideoAnimationStyle =
+  | "Animated Classroom"
+  | "Whiteboard Animation"
+  | "Animated Diagrams";
+
+export interface VideoGenerationRequest {
+  document_id: string;
+  scope: StudyScope;
+  title?: string | null;
+  duration_seconds: VideoDuration;
+  language: VideoLanguage;
+  voice_gender: VideoVoice;
+  animation_style: VideoAnimationStyle;
+}
+
+export interface VideoGenerationJob {
+  job_id: string;
+  document_id: string;
+  title: string;
+  status: VideoStatus;
+  progress: number;
+  current_stage: string;
+  error_message: string | null;
+  video_path: string | null;
+  video_duration: number | null;
+  video_file_size: number | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface VideoPreview {
+  job_id: string;
+  title: string;
+  topic: string;
+  duration_seconds: number;
+  video_url: string;
+  thumbnail_url: string | null;
+  created_at: string;
 }

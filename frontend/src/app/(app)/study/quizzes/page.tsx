@@ -14,20 +14,20 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
 import { RequireAuth } from "@/components/RequireAuth";
+import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useToast } from "@/components/ToastProvider";
 import {
-  StudyDocumentSelect,
   StudyEmpty,
   StudyError,
   StudyField,
   StudyLoading,
-  UnitScopePicker,
   emptyScope,
   formatStudyDateTime,
   studyButtonClass,
   studyInputClass,
-  useStudyDocuments,
+  useStudyDocumentsContext,
 } from "@/components/StudyUi";
+import { useStudySelection } from "@/context/StudySelectionContext";
 import {
   deleteQuiz,
   generateQuiz,
@@ -35,13 +35,13 @@ import {
   getQuizzes,
   submitQuizAttempt,
 } from "@/lib/api";
-import type { PracticeQuiz, QuizAttempt, QuizQuestion } from "@/lib/types";
+import type { PracticeQuiz, QuizAttempt, QuizQuestion, QuizQuestionType, QuizDifficulty, QuizMode, QuizTimer, DocumentResponse } from "@/lib/types";
 
 const LETTERS = ["A", "B", "C", "D"] as const;
 
 export default function PracticeQuizzesPage() {
-  const { documents, loading: documentsLoading, error: documentsError } =
-    useStudyDocuments();
+  const { documents } = useStudyDocumentsContext();
+  const { scope, documentId, setDocument, setScope, loading: scopeLoading } = useStudySelection();
   const { pushToast } = useToast();
   const [quizzes, setQuizzes] = useState<PracticeQuiz[]>([]);
   const [quizzesLoading, setQuizzesLoading] = useState(true);
@@ -54,14 +54,16 @@ export default function PracticeQuizzesPage() {
   const [loadingAttempts, setLoadingAttempts] = useState(false);
   const [generating, setGenerating] = useState(false);
 
-  const [documentId, setDocumentId] = useState("");
   const [title, setTitle] = useState("");
   const [questionCount, setQuestionCount] = useState(10);
-  const [scope, setScope] = useState(emptyScope());
+  const [questionType, setQuestionType] = useState<QuizQuestionType>("Multiple Choice Questions");
+  const [difficulty, setDifficulty] = useState<QuizDifficulty>("Mixed");
+  const [quizMode, setQuizMode] = useState<QuizMode>("Practice Mode");
+  const [timer, setTimer] = useState<QuizTimer>("No Timer");
 
   const activeDocumentId = documentId || documents[0]?.document_id || "";
   const selectedDocument =
-    documents.find((item) => item.document_id === activeDocumentId) ?? null;
+    documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
   const defaultTitle = selectedDocument
     ? `${selectedDocument.subject_name || "Syllabus"} practice quiz`
     : "";
@@ -129,6 +131,10 @@ export default function PracticeQuizzesPage() {
         title: title.trim() || defaultTitle || "Practice quiz",
         scope,
         question_count: questionCount,
+        question_type: questionType,
+        difficulty,
+        quiz_mode: quizMode,
+        timer,
       });
       setQuizzes((current) => [created, ...current]);
       await openQuiz(created);
@@ -156,7 +162,22 @@ export default function PracticeQuizzesPage() {
     }
     setSubmitting(true);
     try {
-      const result = await submitQuizAttempt(selected.id, answers);
+      const markedForReview = Object.entries(answers)
+        .filter(([, value]) => value === "MARKED_REVIEW")
+        .map(([key]) => key);
+      
+      // Build answers without MARKED_REVIEW placeholders
+      const cleanAnswers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(answers)) {
+        if (value !== "MARKED_REVIEW") {
+          cleanAnswers[key] = value;
+        }
+      }
+
+      const result = await submitQuizAttempt(selected.id, cleanAnswers, 
+        quizMode === "Exam Mode" ? 0 : undefined, // time taken would need timer implementation
+        markedForReview
+      );
       setAttempt(result);
       setAttempts((current) => [result, ...current]);
       pushToast(
@@ -177,7 +198,7 @@ export default function PracticeQuizzesPage() {
 
   async function handleDelete() {
     if (!selected) return;
-    if (!window.confirm(`Delete “${selected.title}”? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
     try {
       await deleteQuiz(selected.id);
       setQuizzes((current) => current.filter((item) => item.id !== selected.id));
@@ -223,21 +244,24 @@ export default function PracticeQuizzesPage() {
                 </p>
               </div>
             </div>
-            {documentsError ? (
-              <div className="mt-4">
-                <StudyError message={documentsError} />
+            {documents.length === 0 ? (
+              <div className="mt-4 rounded-lg border border-dashed border-border bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
+                No syllabus uploaded yet.{" "}
+                <a href="/dashboard/create" className="font-semibold text-foreground underline">
+                  Upload one in the Exam workspace
+                </a>{" "}
+                — STUDY reuses the same extracted units.
               </div>
-            ) : documentsLoading ? (
-              <StudyLoading label="Loading syllabus files…" />
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <StudyDocumentSelect
+                <SyllabusTopicSelector
                   documents={documents}
-                  value={activeDocumentId}
-                  onChange={(id) => {
-                    setDocumentId(id);
-                    setScope(emptyScope());
-                  }}
+                  value={scope}
+                  onChange={setScope}
+                  documentId={documentId || undefined}
+                  onDocumentChange={setDocument}
+                  label="Syllabus"
+                  showScopeSelector={true}
                 />
                 <StudyField label="Quiz title">
                   <input
@@ -258,13 +282,53 @@ export default function PracticeQuizzesPage() {
                     onChange={(event) => setQuestionCount(Number(event.target.value))}
                   />
                 </StudyField>
-                <div className="lg:col-span-2">
-                  <UnitScopePicker
-                    document={selectedDocument}
-                    value={scope}
-                    onChange={setScope}
-                  />
-                </div>
+                <StudyField label="Question type">
+                  <select
+                    className={studyInputClass}
+                    value={questionType}
+                    onChange={(event) => setQuestionType(event.target.value as QuizQuestionType)}
+                  >
+                    <option value="Multiple Choice Questions">Multiple Choice Questions</option>
+                    <option value="True or False">True or False</option>
+                    <option value="Fill in the Blanks">Fill in the Blanks</option>
+                    <option value="Mixed">Mixed</option>
+                  </select>
+                </StudyField>
+                <StudyField label="Difficulty">
+                  <select
+                    className={studyInputClass}
+                    value={difficulty}
+                    onChange={(event) => setDifficulty(event.target.value as QuizDifficulty)}
+                  >
+                    <option value="Easy">Easy</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Hard">Hard</option>
+                    <option value="Mixed">Mixed</option>
+                  </select>
+                </StudyField>
+                <StudyField label="Quiz mode">
+                  <select
+                    className={studyInputClass}
+                    value={quizMode}
+                    onChange={(event) => setQuizMode(event.target.value as QuizMode)}
+                  >
+                    <option value="Practice Mode">Practice Mode</option>
+                    <option value="Exam Mode">Exam Mode</option>
+                  </select>
+                </StudyField>
+                <StudyField label="Timer">
+                  <select
+                    className={studyInputClass}
+                    value={timer}
+                    onChange={(event) => setTimer(event.target.value as QuizTimer)}
+                  >
+                    <option value="No Timer">No Timer</option>
+                    <option value="5 Minutes">5 Minutes</option>
+                    <option value="10 Minutes">10 Minutes</option>
+                    <option value="15 Minutes">15 Minutes</option>
+                    <option value="30 Minutes">30 Minutes</option>
+                  </select>
+                </StudyField>
                 <div className="lg:col-span-2">
                   <button type="submit" className={studyButtonClass} disabled={generating}>
                     {generating ? (
@@ -401,6 +465,7 @@ export default function PracticeQuizzesPage() {
                       chosen={chosen}
                       locked={Boolean(attempt)}
                       result={result}
+                      quizMode={selected.quiz_mode}
                       onChoose={(letter) =>
                         setAnswers((current) => ({
                           ...current,
@@ -457,6 +522,7 @@ function QuizQuestionCard({
   chosen,
   locked,
   result,
+  quizMode,
   onChoose,
 }: {
   question: QuizQuestion;
@@ -464,8 +530,11 @@ function QuizQuestionCard({
   chosen: string | null;
   locked: boolean;
   result: QuizAttempt["results"][number] | undefined;
+  quizMode: string;
   onChoose: (letter: string) => void;
 }) {
+  const isExamMode = quizMode === "Exam Mode";
+  
   return (
     <article
       className={`rounded-lg border p-4 ${
@@ -502,24 +571,36 @@ function QuizQuestionCard({
           const letter = LETTERS[optionIndex];
           const active = chosen === letter;
           const correct = locked && letter === question.correct_option;
+          const isMarkedReview = chosen === "MARKED_REVIEW";
           return (
             <button
               key={letter}
               type="button"
               disabled={locked}
-              onClick={() => onChoose(letter)}
+              onClick={() => {
+                if (isExamMode && active) {
+                  // In exam mode, clicking again marks for review
+                  onChoose("MARKED_REVIEW");
+                } else {
+                  onChoose(letter);
+                }
+              }}
               className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-left text-xs leading-5 transition ${
                 correct
                   ? "border-foreground bg-muted font-semibold text-foreground"
-                  : active
-                    ? "border-foreground bg-muted font-semibold text-foreground"
-                    : "border-border bg-card text-muted-foreground hover:border-foreground/25"
+                  : isMarkedReview
+                    ? "border-amber-500 bg-amber-500/10 font-semibold text-amber-700"
+                    : active
+                      ? "border-foreground bg-muted font-semibold text-foreground"
+                      : "border-border bg-card text-muted-foreground hover:border-foreground/25"
               } ${locked ? "cursor-default" : ""}`}
             >
               <span className="font-semibold">{letter}.</span>
               <span>{option}</span>
               {active && !locked ? (
                 <Circle className="ml-auto h-3 w-3 shrink-0 fill-[#171717] text-foreground" />
+              ) : isMarkedReview ? (
+                <span className="ml-auto text-[10px] font-semibold text-amber-600">★</span>
               ) : null}
             </button>
           );

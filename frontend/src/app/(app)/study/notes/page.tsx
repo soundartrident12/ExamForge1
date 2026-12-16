@@ -9,13 +9,15 @@ import {
   Save,
   Sparkles,
   Trash2,
+  Video,
+  X,
+  AlertCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
 import { RequireAuth } from "@/components/RequireAuth";
 import { useToast } from "@/components/ToastProvider";
 import {
-  StudyDocumentSelect,
   StudyEmpty,
   StudyError,
   StudyField,
@@ -24,20 +26,28 @@ import {
   studyButtonClass,
   studyInputClass,
   studySecondaryButtonClass,
-  useStudyDocuments,
+  useStudyDocumentsContext,
 } from "@/components/StudyUi";
+import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
+import { useStudySelection } from "@/context/StudySelectionContext";
 import {
   deleteNote,
   downloadNoteFile,
   generateNote,
   getNotes,
   updateNote,
+  generateVideo,
+  getVideoStatus,
+  videoStatusStreamUrl,
+  downloadVideo,
+  videoPreviewUrl,
+  deleteVideo,
 } from "@/lib/api";
-import type { NoteSection, StudyNote } from "@/lib/types";
+import type { NoteSection, StudyNote, StudyScope, VideoGenerationRequest, VideoGenerationJob, VideoDuration, VideoLanguage, VideoVoice, VideoAnimationStyle, DocumentResponse } from "@/lib/types";
 
 export default function StudyNotesPage() {
-  const { documents, loading: documentsLoading, error: documentsError } =
-    useStudyDocuments();
+  const { documents, loading: documentsLoading } = useStudyDocumentsContext();
+  const { scope, documentId, setDocument, setUnit, setTopic, setSubtopic, setScope, loading: scopeLoading } = useStudySelection();
   const { pushToast } = useToast();
   const [notes, setNotes] = useState<StudyNote[]>([]);
   const [notesLoading, setNotesLoading] = useState(true);
@@ -48,23 +58,32 @@ export default function StudyNotesPage() {
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
 
-  const [documentId, setDocumentId] = useState("");
-  const [unitNumber, setUnitNumber] = useState<number | null>(null);
-  const [topicTitle, setTopicTitle] = useState("");
   const [noteTitle, setNoteTitle] = useState("");
+
+  // Video generation state
+  const [videoModalOpen, setVideoModalOpen] = useState(false);
+  const [videoGenerating, setVideoGenerating] = useState(false);
+  const [videoJob, setVideoJob] = useState<VideoGenerationJob | null>(null);
+  const [videoProgress, setVideoProgress] = useState(0);
+  const [videoStage, setVideoStage] = useState("");
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoEventSource, setVideoEventSource] = useState<EventSource | null>(null);
+
+  // Video settings
+  const [videoDuration, setVideoDuration] = useState<VideoDuration>(120);
+  const [videoLanguage, setVideoLanguage] = useState<VideoLanguage>("English");
+  const [videoVoice, setVideoVoice] = useState<VideoVoice>("Male");
+  const [videoAnimation, setVideoAnimation] = useState<VideoAnimationStyle>("Animated Classroom");
 
   const activeDocumentId = documentId || documents[0]?.document_id || "";
   const selectedDocument =
-    documents.find((item) => item.document_id === activeDocumentId) ?? null;
+    documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
   const selectedUnit = useMemo(() => {
     const units = selectedDocument?.units ?? [];
-    return units.find((unit) => unit.unit_number === unitNumber) ?? units[0] ?? null;
-  }, [selectedDocument, unitNumber]);
+    return units.find((unit: { unit_number: number }) => unit.unit_number === scope.selected_units[0]) ?? units[0] ?? null;
+  }, [selectedDocument, scope.selected_units]);
   const activeUnitNumber = selectedUnit?.unit_number ?? 0;
-  const activeTopicTitle =
-    topicTitle && selectedUnit?.topics.some((topic) => topic.title === topicTitle)
-      ? topicTitle
-      : selectedUnit?.topics[0]?.title ?? "";
+  const activeTopicTitle = scope.selected_topics[String(activeUnitNumber)]?.[0] ?? selectedUnit?.topics[0]?.title ?? "";
 
   useEffect(() => {
     let cancelled = false;
@@ -136,6 +155,176 @@ export default function StudyNotesPage() {
     }
   }
 
+  // Video generation functions
+  function buildVideoScope(): StudyScope {
+    const scope: StudyScope = {
+      selected_units: activeUnitNumber ? [activeUnitNumber] : [],
+      selected_topics: {},
+      selected_subtopics: {},
+    };
+    if (activeUnitNumber && activeTopicTitle && selectedUnit) {
+      scope.selected_topics[String(activeUnitNumber)] = [activeTopicTitle];
+    }
+    return scope;
+  }
+
+  async function handleGenerateVideo() {
+    if (!activeDocumentId) {
+      pushToast("Choose a syllabus first.", "error");
+      return;
+    }
+    if (!activeTopicTitle) {
+      pushToast("Select a topic first.", "error");
+      return;
+    }
+
+    setVideoGenerating(true);
+    setVideoError(null);
+    setVideoProgress(0);
+    setVideoStage("Initializing...");
+
+    try {
+      const request: VideoGenerationRequest = {
+        document_id: activeDocumentId,
+        scope: buildVideoScope(),
+        title: `Video: ${activeTopicTitle}`,
+        duration_seconds: videoDuration,
+        language: videoLanguage,
+        voice_gender: videoVoice,
+        animation_style: videoAnimation,
+      };
+
+      const job = await generateVideo(request);
+      setVideoJob(job);
+      setVideoModalOpen(false);
+
+      // Start streaming progress
+      await streamVideoProgress(job.job_id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to start video generation";
+      setVideoError(message);
+      pushToast(message, "error");
+    } finally {
+      setVideoGenerating(false);
+    }
+  }
+
+  function getSessionToken(): string | null {
+    if (typeof document === "undefined") return null;
+    const cookies = document.cookie.split(";");
+    for (const cookie of cookies) {
+      const [name, value] = cookie.trim().split("=");
+      if (name === "examforge_session") {
+        return decodeURIComponent(value);
+      }
+    }
+    return null;
+  }
+
+  async function streamVideoProgress(jobId: string) {
+    // Close existing event source if any
+    if (videoEventSource) {
+      videoEventSource.close();
+    }
+
+    const token = getSessionToken();
+    const eventSource = new EventSource(videoStatusStreamUrl(jobId, token || undefined));
+    setVideoEventSource(eventSource);
+
+    eventSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (data.status) {
+          setVideoProgress(data.progress || 0);
+          setVideoStage(data.stage || data.status);
+          if (data.error) setVideoError(data.error);
+        }
+      } catch {
+        // Ignore parse errors
+      }
+    };
+
+    eventSource.addEventListener("progress", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        setVideoProgress(data.progress || 0);
+        setVideoStage(data.stage || "Processing...");
+        if (data.error) setVideoError(data.error);
+        if (data.status === "ready" || data.status === "failed") {
+          eventSource.close();
+          // Fetch final status
+          pollVideoCompletion(jobId);
+        }
+      } catch {
+        // Ignore
+      }
+    });
+
+    eventSource.onerror = () => {
+      eventSource.close();
+      // Fallback to polling
+      pollVideoCompletion(jobId);
+    };
+  }
+
+  async function pollVideoCompletion(jobId: string) {
+    let attempts = 0;
+    const maxAttempts = 60; // 5 minutes max
+
+    while (attempts < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      try {
+        const job = await getVideoStatus(jobId);
+        setVideoJob(job);
+        setVideoProgress(job.progress);
+        setVideoStage(job.current_stage);
+        if (job.error_message) setVideoError(job.error_message);
+
+        if (job.status === "ready" || job.status === "failed") {
+          pushToast(
+            job.status === "ready" ? "Video generated successfully!" : `Video generation failed: ${job.error_message || "Unknown error"}`,
+            job.status === "ready" ? "success" : "error"
+          );
+          break;
+        }
+      } catch {
+        // Ignore polling errors
+      }
+      attempts++;
+    }
+  }
+
+  function closeVideoModal() {
+    setVideoModalOpen(false);
+    setVideoError(null);
+    if (videoEventSource) {
+      videoEventSource.close();
+      setVideoEventSource(null);
+    }
+  }
+
+  async function handleDownloadVideo() {
+    if (!videoJob) return;
+    try {
+      await downloadVideo(videoJob.job_id);
+      pushToast("Video downloaded.", "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Download failed", "error");
+    }
+  }
+
+  async function handleDeleteVideo() {
+    if (!videoJob) return;
+    if (!window.confirm("Delete this generated video?")) return;
+    try {
+      await deleteVideo(videoJob.job_id);
+      setVideoJob(null);
+      pushToast("Video deleted.", "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Delete failed", "error");
+    }
+  }
+
   function updateSection(index: number, patch: Partial<NoteSection>) {
     setSectionsDraft((current) =>
       current.map((section, sectionIndex) =>
@@ -194,7 +383,7 @@ export default function StudyNotesPage() {
 
   async function handleDelete() {
     if (!selected) return;
-    if (!window.confirm(`Delete “${selected.title}”? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
     try {
       await deleteNote(selected.id);
       setNotes((current) => current.filter((item) => item.id !== selected.id));
@@ -228,22 +417,26 @@ export default function StudyNotesPage() {
                 </p>
               </div>
             </div>
-            {documentsError ? (
-              <div className="mt-4">
-                <StudyError message={documentsError} />
+            {documents.length === 0 ? (
+              <div className="mt-4 rounded-lg border border-dashed border-border bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
+                No syllabus uploaded yet.{" "}
+                <a href="/dashboard/create" className="font-semibold text-foreground underline">
+                  Upload one in the Exam workspace
+                </a>{" "}
+                — STUDY reuses the same extracted units.
               </div>
             ) : documentsLoading ? (
               <StudyLoading label="Loading syllabus files…" />
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <StudyDocumentSelect
+                <SyllabusTopicSelector
                   documents={documents}
-                  value={activeDocumentId}
-                  onChange={(id) => {
-                    setDocumentId(id);
-                    setUnitNumber(null);
-                    setTopicTitle("");
-                  }}
+                  value={scope}
+                  onChange={setScope}
+                  documentId={documentId || undefined}
+                  onDocumentChange={setDocument}
+                  label="Syllabus"
+                  showScopeSelector={true}
                 />
                 <StudyField label="Note title (optional)">
                   <input
@@ -254,40 +447,7 @@ export default function StudyNotesPage() {
                     placeholder="Leave blank to use the topic name"
                   />
                 </StudyField>
-                <StudyField label="Unit">
-                  <select
-                    className={studyInputClass}
-                    value={activeUnitNumber}
-                    onChange={(event) => {
-                      setUnitNumber(Number(event.target.value));
-                      setTopicTitle("");
-                    }}
-                  >
-                    {selectedDocument?.units.map((unit) => (
-                      <option key={unit.unit_number} value={unit.unit_number}>
-                        Unit {unit.unit_number} · {unit.title || "Untitled"}
-                      </option>
-                    ))}
-                  </select>
-                </StudyField>
-                <StudyField label="Topic">
-                  <select
-                    className={studyInputClass}
-                    value={activeTopicTitle}
-                    onChange={(event) => setTopicTitle(event.target.value)}
-                  >
-                    {selectedUnit?.topics.length ? (
-                      selectedUnit.topics.map((topic) => (
-                        <option key={topic.title} value={topic.title}>
-                          {topic.title}
-                        </option>
-                      ))
-                    ) : (
-                      <option value="">Whole unit</option>
-                    )}
-                  </select>
-                </StudyField>
-                <div className="lg:col-span-2">
+                <div className="lg:col-span-2 flex flex-wrap gap-3">
                   <button type="submit" className={studyButtonClass} disabled={generating}>
                     {generating ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -295,6 +455,19 @@ export default function StudyNotesPage() {
                       <Sparkles className="h-4 w-4" />
                     )}
                     {generating ? "Writing study notes…" : "Generate and save note"}
+                  </button>
+                  <button
+                    type="button"
+                    className={studyButtonClass}
+                    onClick={() => setVideoModalOpen(true)}
+                    disabled={generating || videoGenerating || !activeDocumentId || !activeTopicTitle}
+                  >
+                    {videoGenerating ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Video className="h-4 w-4" />
+                    )}
+                    {videoGenerating ? "Starting video…" : "Generate AI Video"}
                   </button>
                 </div>
               </form>
@@ -485,6 +658,224 @@ export default function StudyNotesPage() {
               ) : null}
             </section>
           ) : null}
+
+          {/* Video Generation Modal */}
+          {videoModalOpen && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50" onClick={closeVideoModal}>
+              <div className="w-full max-w-md rounded-lg border border-border bg-card p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="text-lg font-semibold text-foreground">Generate AI Video</h3>
+                  <button onClick={closeVideoModal} className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted transition">
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+
+                <div className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-foreground mb-1">
+                      Topic: {activeTopicTitle}
+                    </label>
+                    <p className="text-xs text-muted-foreground">
+                      Unit {activeUnitNumber} · {selectedUnit?.title || ""}
+                    </p>
+                  </div>
+
+                  <div className="grid gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-foreground mb-1">Duration</label>
+                      <select
+                        className={studyInputClass}
+                        value={videoDuration}
+                        onChange={(e) => setVideoDuration(Number(e.target.value) as VideoDuration)}
+                        disabled={videoGenerating}
+                      >
+                        <option value={120}>2 Minutes</option>
+                        <option value={300}>5 Minutes</option>
+                        <option value={600}>10 Minutes</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-foreground mb-1">Language</label>
+                      <select
+                        className={studyInputClass}
+                        value={videoLanguage}
+                        onChange={(e) => setVideoLanguage(e.target.value as VideoLanguage)}
+                        disabled={videoGenerating}
+                      >
+                        <option value="English">English</option>
+                        <option value="Tamil">Tamil</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-foreground mb-1">Voice</label>
+                      <select
+                        className={studyInputClass}
+                        value={videoVoice}
+                        onChange={(e) => setVideoVoice(e.target.value as VideoVoice)}
+                        disabled={videoGenerating}
+                      >
+                        <option value="Male">Male</option>
+                        <option value="Female">Female</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-foreground mb-1">Animation Style</label>
+                      <select
+                        className={studyInputClass}
+                        value={videoAnimation}
+                        onChange={(e) => setVideoAnimation(e.target.value as VideoAnimationStyle)}
+                        disabled={videoGenerating}
+                      >
+                        <option value="Animated Classroom">Animated Classroom</option>
+                        <option value="Whiteboard Animation">Whiteboard Animation</option>
+                        <option value="Animated Diagrams">Animated Diagrams</option>
+                      </select>
+                    </div>
+
+                    {videoError && (
+                    <div className="flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">
+                      <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                      <span>{videoError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 pt-2">
+                    <button
+                      type="button"
+                      className={studySecondaryButtonClass}
+                      onClick={closeVideoModal}
+                      disabled={videoGenerating}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className={studyButtonClass}
+                      onClick={handleGenerateVideo}
+                      disabled={videoGenerating || !activeDocumentId || !activeTopicTitle}
+                    >
+                      {videoGenerating ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Starting…
+                        </>
+                      ) : (
+                        <>
+                          <Video className="h-4 w-4" />
+                          Generate Video
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          )}
+
+          {videoError && (
+            <div className="flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <span>{videoError}</span>
+            </div>
+          )}
+
+          {/* Video Progress / Preview */}
+          {videoJob && (
+            <section className="rounded-lg border border-border bg-card p-5 mt-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="type-card-title text-foreground">AI Video Generation</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {videoJob.title} · {videoJob.status === "ready" ? "Ready" : videoJob.current_stage}
+                  </p>
+                </div>
+                <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                  videoJob.status === "ready" ? "bg-green-100 text-green-800" :
+                  videoJob.status === "failed" ? "bg-red-100 text-red-800" :
+                  "bg-blue-100 text-blue-800"
+                }`}>
+                  {videoJob.status}
+                </span>
+              </div>
+
+              {videoJob.status !== "ready" && videoJob.status !== "failed" && (
+                <div className="mt-4 space-y-2">
+                  <div className="flex items-center gap-2 text-sm">
+                    <span className="w-24 text-muted-foreground">Progress</span>
+                    <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-primary transition-all duration-300"
+                        style={{ width: `${videoProgress}%` }}
+                      />
+                    </div>
+                    <span className="w-10 text-right">{videoProgress}%</span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{videoStage}</p>
+                </div>
+              )}
+
+              {videoJob.status === "ready" && videoJob.video_path && (
+                <div className="mt-4 space-y-3">
+                  <video
+                    src={videoPreviewUrl(videoJob.job_id)}
+                    controls
+                    className="w-full rounded-lg border border-border"
+                    style={{ maxHeight: "400px" }}
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className={studyButtonClass}
+                      onClick={handleDownloadVideo}
+                    >
+                      <Download className="h-4 w-4" /> Download MP4
+                    </button>
+                    <button
+                      type="button"
+                      className={studySecondaryButtonClass}
+                      onClick={() => {
+                        setVideoJob(null);
+                        pushToast("Ready for new video generation.", "success");
+                      }}
+                    >
+                      Generate Another
+                    </button>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
+                      onClick={handleDeleteVideo}
+                    >
+                      <Trash2 className="h-4 w-4" /> Delete
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {videoJob.status === "failed" && (
+                <div className="mt-4 flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">
+                  <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                  <div>
+                    <p className="font-medium">Generation failed</p>
+                    <p className="text-xs mt-1">{videoJob.error_message || "Unknown error"}</p>
+                    <button
+                      type="button"
+                      className="mt-2 text-xs underline"
+                      onClick={() => {
+                        setVideoJob(null);
+                        setVideoModalOpen(true);
+                      }}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
         </div>
       </DashboardShell>
     </RequireAuth>

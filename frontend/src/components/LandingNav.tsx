@@ -2,12 +2,10 @@
 
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
-  ArrowRight,
   BookOpen,
-  FileText,
-  GraduationCap,
   Home,
   LayoutDashboard,
+  LogOut,
   Menu,
   Sparkles,
   UserRound,
@@ -15,7 +13,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type MouseEvent } from "react";
 import { BrandLogo } from "@/components/BrandLogo";
 import { useAuth } from "@/components/AuthProvider";
@@ -31,10 +29,17 @@ const LINKS: Array<{
   icon: LucideIcon;
 }> = [
   { label: "Home", href: "/", section: "home", icon: Home },
-  { label: "EXAM", href: "/dashboard", section: null, icon: FileText },
-  { label: "STUDY", href: "/study", section: null, icon: GraduationCap },
   { label: "Features", href: "#features", section: "features", icon: Sparkles },
   { label: "About", href: "#about", section: "about", icon: BookOpen },
+];
+
+const AUTH_LINKS: Array<{
+  label: string;
+  href: string;
+  icon: LucideIcon;
+}> = [
+  { label: "My Workspace", href: "/workspace", icon: LayoutDashboard },
+  { label: "Teacher Profile", href: "/profile", icon: UserRound },
 ];
 
 const PRIMARY_ACTION =
@@ -44,7 +49,8 @@ const GHOST_ACTION =
   "inline-flex items-center justify-center gap-2 rounded-full border border-[#d4d4d4] bg-[#ffffff]/70 px-4 py-2.5 text-sm font-semibold text-[#262626] transition hover:border-[#171717]/35 hover:bg-[#ffffff] hover:text-[#0a0a0a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#171717] focus-visible:ring-offset-2 focus-visible:ring-offset-[#fafafa]";
 
 function NavActions({ mobile = false }: { mobile?: boolean }) {
-  const { teacher, loading } = useAuth();
+  const { teacher, loading, signOut } = useAuth();
+  const router = useRouter();
   const layout = mobile ? "w-full" : "";
 
   if (loading) {
@@ -57,31 +63,40 @@ function NavActions({ mobile = false }: { mobile?: boolean }) {
   }
 
   if (teacher) {
+    const handleSignOut = async () => {
+      await signOut();
+      router.replace("/");
+    };
+
     return (
       <>
-        <Link href="/dashboard" className={`${GHOST_ACTION} ${layout}`}>
-          <LayoutDashboard className="h-4 w-4" />
-          My Dashboard
-        </Link>
-        <Link href="/study" className={`${PRIMARY_ACTION} ${layout}`}>
-          Open STUDY
-          <ArrowRight className="h-4 w-4" />
-        </Link>
+        {AUTH_LINKS.map((link) => (
+          <Link
+            key={link.label}
+            href={link.href}
+            className={`${GHOST_ACTION} ${layout}`}
+          >
+            <link.icon className="h-4 w-4" />
+            {link.label}
+          </Link>
+        ))}
+        <button
+          type="button"
+          className={`${PRIMARY_ACTION} ${layout}`}
+          onClick={handleSignOut}
+        >
+          <LogOut className="h-4 w-4" />
+          Logout
+        </button>
       </>
     );
   }
 
   return (
-    <>
-      <Link href="/login" className={`${GHOST_ACTION} ${layout}`}>
-        <UserRound className="h-4 w-4" />
-        Teacher Login
-      </Link>
-      <Link href="/login?next=/dashboard" className={`${PRIMARY_ACTION} ${layout}`}>
-        Get Started
-        <ArrowRight className="h-4 w-4" />
-      </Link>
-    </>
+    <Link href="/login" className={`${PRIMARY_ACTION} ${layout}`}>
+      <UserRound className="h-4 w-4" />
+      Login
+    </Link>
   );
 }
 

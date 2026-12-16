@@ -63,6 +63,37 @@ async def init_db() -> None:
             "ON paper_documents (paper_id, document_type) WHERE is_current",
             "UPDATE questions SET course_outcome = 'CO' || unit_number "
             "WHERE unit_number BETWEEN 1 AND 5",
+            # PRACTICE QUIZ TABLES
+            "ALTER TABLE practice_quizzes ADD COLUMN IF NOT EXISTS quiz_mode VARCHAR(20) NOT NULL DEFAULT 'Practice Mode'",
+            "ALTER TABLE practice_quizzes ADD COLUMN IF NOT EXISTS timer_seconds INTEGER",
+            "ALTER TABLE quiz_attempts ADD COLUMN IF NOT EXISTS time_taken_seconds INTEGER",
+            "ALTER TABLE quiz_attempts ADD COLUMN IF NOT EXISTS marked_for_review JSONB NOT NULL DEFAULT '[]'::jsonb",
+            # VIDEO GENERATION TABLE
+            """CREATE TABLE IF NOT EXISTS video_generations (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                teacher_id UUID NOT NULL REFERENCES teachers(id) ON DELETE CASCADE,
+                document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                title VARCHAR(200) NOT NULL,
+                scope JSONB NOT NULL DEFAULT '{}',
+                duration_seconds INTEGER NOT NULL DEFAULT 120,
+                language VARCHAR(20) NOT NULL DEFAULT 'English',
+                voice_gender VARCHAR(10) NOT NULL DEFAULT 'Male',
+                animation_style VARCHAR(30) NOT NULL DEFAULT 'Animated Classroom',
+                subtitles_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                status VARCHAR(30) NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                current_stage VARCHAR(100) NOT NULL DEFAULT 'Initializing...',
+                error_message TEXT,
+                video_path TEXT,
+                video_duration INTEGER,
+                video_file_size INTEGER,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                completed_at TIMESTAMPTZ
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_video_generations_teacher_id ON video_generations (teacher_id)",
+            "CREATE INDEX IF NOT EXISTS ix_video_generations_document_id ON video_generations (document_id)",
+            "CREATE INDEX IF NOT EXISTS ix_video_generations_status ON video_generations (status)",
         )
         for statement in statements:
             await connection.execute(text(statement))
