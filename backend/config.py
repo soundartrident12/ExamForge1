@@ -86,6 +86,11 @@ class Settings(BaseSettings):
     ai_reasoning_max_tokens: int = Field(default=0, ge=0, le=32000)
     ai_retry_backoff_seconds: float = 2.0
 
+    # ------------------------------------------------------------ TTS Settings
+    tts_provider_order: str = "edge_tts,gtts,pyttsx3"
+    tts_timeout: int = Field(default=120, ge=30, le=300)
+    tts_max_retries: int = Field(default=2, ge=0, le=5)
+
     @field_validator("openrouter_api_key")
     @classmethod
     def _strip_key(cls, value: str) -> str:

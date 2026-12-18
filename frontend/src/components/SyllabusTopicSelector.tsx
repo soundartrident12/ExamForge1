@@ -75,14 +75,22 @@ export function SyllabusTopicSelector({
       })
       .catch((err) => {
         if (!cancelled) {
-          setOutlineError(err instanceof Error ? err.message : "Failed to load syllabus outline");
+          const message = err instanceof Error ? err.message : "Failed to load syllabus outline";
+          setOutlineError(message);
           setOutlineLoading(false);
+          
+          // If document not found (404) or access denied (403), clear the invalid document selection
+          if (message.includes("404") || message.includes("403") || message.includes("Not Found") || message.includes("Access denied")) {
+            setActiveDocumentId("");
+            setOutline(null);
+            onDocumentChange?.("");
+          }
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeDocumentId, documents]);
+  }, [activeDocumentId, documents, onDocumentChange]);
 
   // Reset dependent selections when document actually changes
   useEffect(() => {

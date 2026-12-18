@@ -18,7 +18,7 @@ export const metadata = {
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
   return (
-    <html lang="en" className={`${inter.variable} h-full`}>
+    <html lang="en" className={`${inter.variable} h-full`} data-scroll-behavior="smooth">
       <body className="flex min-h-full flex-col bg-background font-sans text-foreground antialiased">
         <ToastProvider>
           <AuthProvider>{children}</AuthProvider>
