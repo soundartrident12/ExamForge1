@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -44,7 +43,6 @@ from video_schemas import (
     DEFAULT_ANIMATION_STYLES,
 )
 from sse import publish
-from tts_service import TTSService, get_tts_service
 
 try:
     import imageio_ffmpeg
@@ -63,46 +61,6 @@ except Exception as exc:
     PIL_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
-
-
-async def _run_command(cmd: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
-    """Run a command using subprocess.run in a thread pool (Windows-compatible).
-    
-    Args:
-        cmd: Command and arguments as a list
-        timeout: Timeout in seconds
-        
-    Returns:
-        CompletedProcess with stdout, stderr, and returncode
-        
-    Raises:
-        RuntimeError: If command fails or times out
-    """
-    def _run():
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            shell=False,
-        )
-    
-    try:
-        result = await asyncio.to_thread(_run)
-        if result.returncode != 0:
-            error_msg = result.stderr.strip() if result.stderr else "Unknown error"
-            logger.error("Command failed (code %d): %s", result.returncode, error_msg)
-            raise RuntimeError(f"Command failed (exit code {result.returncode}): {error_msg}")
-        return result
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"Command timed out after {timeout}s")
-    except FileNotFoundError:
-        raise RuntimeError(f"Command not found: {cmd[0]}")
-    except Exception as exc:
-        logger.exception("Command execution error: %s", exc)
-        raise RuntimeError(f"Command execution error: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -364,11 +322,7 @@ async def run_video_generation_pipeline(
         if not final_video_path:
             raise RuntimeError("Failed to compose video")
 
-        # Stage 7: Validate final video
-        await update_job_progress(session, job_id, status="validating", progress=90, stage="Validating video output...")
-        await _validate_final_video(final_video_path)
-
-        # Stage 8: Finalize
+        # Stage 7: Finalize
         await update_job_progress(session, job_id, status="finalizing", progress=95, stage="Finalizing video...")
         file_size = final_video_path.stat().st_size
         relative_path = _get_relative_path(final_video_path)
@@ -652,49 +606,132 @@ def _fallback_storyboard(
 async def _generate_audio_for_scenes(
     context: VideoGenerationContext, storyboard: VideoStoryboard
 ) -> list[SceneAssets]:
-    """Generate TTS audio for each scene using the TTS service with multi-provider fallback.
-    
-    Raises:
-        RuntimeError: If TTS generation fails for any scene. No silent audio fallback.
-    """
+    """Generate TTS audio for each scene using edge-tts (free, local)."""
     scene_assets = []
     temp_dir = Path(tempfile.gettempdir()) / f"examforge_video_{context.job_id}"
     temp_dir.mkdir(parents=True, exist_ok=True)
 
-    # Get TTS service with configured providers
-    tts_service = get_tts_service()
-    
-    logger.info("Generating audio for %d scenes using TTS providers: %s", 
-                len(storyboard.scenes), tts_service.get_available_providers())
+    # Voice mapping for edge-tts
+    voice_map = {
+        ("English", "Male"): "en-US-GuyNeural",
+        ("English", "Female"): "en-US-JennyNeural",
+        ("Tamil", "Male"): "ta-IN-ValluvarNeural",
+        ("Tamil", "Female"): "ta-IN-PallaviNeural",
+    }
+    voice = voice_map.get((context.request.language, context.request.voice_gender), "en-US-GuyNeural")
 
     for i, scene in enumerate(storyboard.scenes):
-        audio_path = temp_dir / f"scene_{scene.scene_id}_audio.mp3"
-
-        # Generate audio using TTS service with automatic fallback
-        # Per requirements: never silently replace failed narration with silent audio
         try:
-            result = await tts_service.generate(
-                text=scene.narration,
-                language=context.request.language,
-                gender=context.request.voice_gender,
-                output_path=audio_path,
+            audio_path = temp_dir / f"scene_{scene.scene_id}_audio.mp3"
+
+            # Generate audio with edge-tts
+            await _run_edge_tts(scene.narration, voice, audio_path)
+
+            # Get actual audio duration
+            duration = await _get_audio_duration(audio_path)
+
+            scene_assets.append(
+                SceneAssets(
+                    scene_id=scene.scene_id,
+                    video_path=Path(""),  # Will be filled after rendering
+                    audio_path=audio_path,
+                    duration_seconds=duration,
+                )
             )
-            logger.info("Scene %d audio generated: provider=%s, voice=%s, duration=%.2fs",
-                       scene.scene_id, result.provider, result.voice, result.duration_seconds)
+
         except Exception as exc:
             logger.error("Failed to generate audio for scene %d: %s", scene.scene_id, exc)
-            raise RuntimeError(f"Audio generation failed for scene {scene.scene_id}: {exc}") from exc
-
-        scene_assets.append(
-            SceneAssets(
-                scene_id=scene.scene_id,
-                video_path=Path(""),  # Will be filled after rendering
-                audio_path=audio_path,
-                duration_seconds=result.duration_seconds,
+            # Create silent audio as fallback
+            silent_path = temp_dir / f"scene_{scene.scene_id}_silent.mp3"
+            await _generate_silent_audio(scene.duration_seconds, silent_path)
+            scene_assets.append(
+                SceneAssets(
+                    scene_id=scene.scene_id,
+                    video_path=Path(""),
+                    audio_path=silent_path,
+                    duration_seconds=scene.duration_seconds,
+                )
             )
-        )
 
     return scene_assets
+
+
+async def _run_edge_tts(text: str, voice: str, output_path: Path) -> None:
+    """Run edge-tts to generate speech audio using python -m edge_tts."""
+    import sys
+    # Escape text for command line
+    escaped_text = text.replace('"', '\\"').replace("'", "\\'")
+
+    cmd = [
+        sys.executable, "-m", "edge_tts",
+        "--voice", voice,
+        "--text", escaped_text,
+        "--write-media", str(output_path),
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.error("edge-tts failed (code %d): %s", proc.returncode, error_msg)
+        raise RuntimeError(f"edge-tts failed (exit code {proc.returncode}): {error_msg}")
+
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise RuntimeError("edge-tts produced empty file")
+
+
+async def _generate_silent_audio(duration_seconds: float, output_path: Path) -> None:
+    """Generate silent audio using FFmpeg (bundled)."""
+    cmd = [
+        FFmpeg_EXE, "-y",
+        "-f", "lavfi",
+        "-i", f"anullsrc=r=44100:cl=stereo",
+        "-t", str(duration_seconds),
+        "-c:a", "libmp3lame",
+        "-b:a", "128k",
+        str(output_path),
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.error("FFmpeg silent audio generation failed (code %d): %s", proc.returncode, error_msg)
+        raise RuntimeError(f"FFmpeg silent audio failed (exit code {proc.returncode}): {error_msg}")
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise RuntimeError("FFmpeg produced empty silent audio file")
+
+
+async def _get_audio_duration(audio_path: Path) -> float:
+    """Get audio duration using FFprobe."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(audio_path),
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.error("FFprobe failed (code %d): %s", proc.returncode, error_msg)
+        raise RuntimeError(f"FFprobe failed (exit code {proc.returncode}): {error_msg}")
+    try:
+        return float(stdout.decode().strip())
+    except ValueError:
+        return 0.0
 
 
 async def _render_animations(
@@ -1233,7 +1270,16 @@ async def _convert_webm_to_mp4(input_path: Path, output_path: Path) -> None:
         "-movflags", "+faststart",
         str(output_path),
     ]
-    await _run_command(cmd, timeout=300)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.error("FFmpeg WebM to MP4 conversion failed (code %d): %s", proc.returncode, error_msg)
+        raise RuntimeError(f"FFmpeg conversion failed (exit code {proc.returncode}): {error_msg}")
     if not output_path.exists() or output_path.stat().st_size == 0:
         raise RuntimeError("FFmpeg produced empty output file")
 
@@ -1431,7 +1477,18 @@ async def _encode_frames_to_video(frames_dir: Path, output_path: Path, fps: int 
         "-movflags", "+faststart",
         str(output_path),
     ]
-    await _run_command(cmd, timeout=300)
+    
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.error("FFmpeg frame encoding failed (code %d): %s", proc.returncode, error_msg)
+        raise RuntimeError(f"FFmpeg frame encoding failed (exit code {proc.returncode}): {error_msg}")
     
     if not output_path.exists() or output_path.stat().st_size == 0:
         raise RuntimeError("FFmpeg produced empty output file")
@@ -1453,10 +1510,16 @@ async def _combine_video_audio(
         "-shortest",
         str(output_path),
     ]
-    try:
-        await _run_command(cmd, timeout=300)
-    except RuntimeError as exc:
-        logger.warning("FFmpeg combine failed: %s", exc)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.warning("FFmpeg combine failed (code %d): %s", proc.returncode, error_msg)
         # Fallback: copy video only
         shutil.copy2(video_path, output_path)
         return
@@ -1496,7 +1559,17 @@ async def _compose_video(
         "-movflags", "+faststart",
         str(final_output),
     ]
-    await _run_command(cmd, timeout=300)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip() if stderr else "Unknown error"
+        logger.error("FFmpeg concatenation failed (code %d): %s", proc.returncode, error_msg)
+        raise RuntimeError(f"FFmpeg concatenation failed (exit code {proc.returncode}): {error_msg}")
     if not final_output.exists() or final_output.stat().st_size == 0:
         raise RuntimeError("FFmpeg produced empty final video")
 
@@ -1529,176 +1602,6 @@ def _get_relative_path(absolute_path: Path) -> str:
         target_path = target_dir / absolute_path.name
         shutil.copy2(absolute_path, target_path)
         return target_path.relative_to(root).as_posix()
-
-
-async def _validate_final_video(video_path: Path) -> None:
-    """Validate the final video has proper audio and video streams.
-    
-    Checks:
-    - File exists and is readable
-    - Valid video stream exists
-    - Valid audio stream exists
-    - Audio is not completely silent
-    - Video duration matches expected
-    - Video is playable (correct codecs)
-    
-    Raises:
-        RuntimeError: If validation fails
-    """
-    if not video_path.exists() or not video_path.is_file():
-        raise RuntimeError("Video file does not exist")
-
-    if video_path.stat().st_size == 0:
-        raise RuntimeError("Video file is empty")
-
-    # Use ffprobe to check video and audio streams
-    cmd = [
-        FFmpeg_EXE.replace("ffmpeg", "ffprobe"), "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=codec_name,width,height,r_frame_rate",
-        "-of", "json",
-        str(video_path),
-    ]
-    
-    try:
-        result = await _run_command(cmd, timeout=30)
-        import json
-        video_info = json.loads(result.stdout)
-        video_streams = video_info.get("streams", [])
-        if not video_streams:
-            raise RuntimeError("No video stream found in output file")
-        
-        video_stream = video_streams[0]
-        codec = video_stream.get("codec_name", "")
-        width = video_stream.get("width", 0)
-        height = video_stream.get("height", 0)
-        
-        if codec != "h264":
-            logger.warning("Video codec is %s, expected h264", codec)
-        if width < 640 or height < 360:
-            logger.warning("Video resolution is %dx%d, expected at least 640x360", width, height)
-            
-        logger.info("Video stream validated: codec=%s, resolution=%dx%d", codec, width, height)
-        
-    except json.JSONDecodeError:
-        raise RuntimeError("Failed to parse video stream info")
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        logger.error("Video stream validation error: %s", exc)
-        raise RuntimeError(f"Video stream validation failed: {exc}")
-
-    # Check audio stream
-    cmd = [
-        FFmpeg_EXE.replace("ffmpeg", "ffprobe"), "-v", "error",
-        "-select_streams", "a:0",
-        "-show_entries", "stream=codec_name,sample_rate,channels",
-        "-of", "json",
-        str(video_path),
-    ]
-    
-    try:
-        result = await _run_command(cmd, timeout=30)
-        import json
-        audio_info = json.loads(result.stdout)
-        audio_streams = audio_info.get("streams", [])
-        if not audio_streams:
-            raise RuntimeError("No audio stream found in output file - narration missing!")
-        
-        audio_stream = audio_streams[0]
-        codec = audio_stream.get("codec_name", "")
-        sample_rate = audio_stream.get("sample_rate", 0)
-        channels = audio_stream.get("channels", 0)
-        
-        if codec not in ("aac", "mp3"):
-            logger.warning("Audio codec is %s, expected aac or mp3", codec)
-            
-        logger.info("Audio stream validated: codec=%s, sample_rate=%s, channels=%s", codec, sample_rate, channels)
-        
-    except json.JSONDecodeError:
-        raise RuntimeError("Failed to parse audio stream info")
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        logger.error("Audio stream validation error: %s", exc)
-        raise RuntimeError(f"Audio stream validation failed: {exc}")
-
-    # Check audio is not silent by measuring volume
-    cmd = [
-        FFmpeg_EXE.replace("ffmpeg", "ffprobe"), "-v", "error",
-        "-af", "volumedetect",
-        "-f", "null",
-        "-",
-        "-i", str(video_path),
-    ]
-    
-    try:
-        # Use stdin for the volumedetect filter
-        def _run_volumedetect():
-            return subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                shell=False,
-                input="",  # stdin
-            )
-        
-        result = await asyncio.to_thread(_run_volumedetect)
-        stderr_output = result.stderr
-        
-        # Parse volumedetect output
-        mean_volume = -100.0
-        max_volume = -100.0
-        for line in stderr_output.split('\n'):
-            if "mean_volume" in line:
-                try:
-                    mean_volume = float(line.split(':')[-1].strip().replace('dB', ''))
-                except Exception:
-                    pass
-            if "max_volume" in line:
-                try:
-                    max_volume = float(line.split(':')[-1].strip().replace('dB', ''))
-                except Exception:
-                    pass
-        
-        logger.info("Audio volume: mean=%.2fdB, max=%.2fdB", mean_volume, max_volume)
-        
-        # If max volume is very low, audio is likely silent
-        if max_volume < -50.0:  # Very quiet
-            raise RuntimeError(f"Audio appears to be silent (max volume: {max_volume:.1f}dB)")
-            
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        logger.warning("Could not verify audio volume: %s", exc)
-        # Don't fail on this - it's a best-effort check
-
-    # Verify duration matches expected (approximately)
-    cmd = [
-        FFmpeg_EXE.replace("ffmpeg", "ffprobe"), "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(video_path),
-    ]
-    
-    try:
-        result = await _run_command(cmd, timeout=30)
-        duration = float(result.stdout.strip())
-        logger.info("Video duration: %.2fs", duration)
-        
-        if duration < 1.0:
-            raise RuntimeError(f"Video duration too short: {duration:.2f}s")
-            
-    except ValueError:
-        raise RuntimeError("Could not determine video duration")
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        logger.error("Duration validation error: %s", exc)
-        raise RuntimeError(f"Duration validation failed: {exc}")
 
 
 def _normalize_scene_durations(scenes: list[VideoScene], target_duration: int) -> list[VideoScene]:

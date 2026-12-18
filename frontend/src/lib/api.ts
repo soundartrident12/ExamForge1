@@ -918,37 +918,6 @@ export async function deleteFlashcardDeck(deckId: string): Promise<void> {
   );
 }
 
-// Map user-friendly dropdown values to backend API values
-function mapQuizQuestionType(type: string): "mcq" | "true_false" | "fill_blank" | "mixed" {
-  const map: Record<string, "mcq" | "true_false" | "fill_blank" | "mixed"> = {
-    "Multiple Choice Questions": "mcq",
-    "True or False": "true_false",
-    "Fill in the Blanks": "fill_blank",
-    "Mixed": "mixed",
-  };
-  return map[type] ?? "mcq";
-}
-
-function mapQuizDifficulty(difficulty: string): "easy" | "medium" | "hard" | "mixed" {
-  const map: Record<string, "easy" | "medium" | "hard" | "mixed"> = {
-    "Easy": "easy",
-    "Medium": "medium",
-    "Hard": "hard",
-    "Mixed": "mixed",
-  };
-  return map[difficulty] ?? "mixed";
-}
-
-function mapQuizMode(mode: string): "Practice Mode" | "Exam Mode" {
-  return mode === "Exam Mode" ? "Exam Mode" : "Practice Mode";
-}
-
-function mapQuizTimer(timer: string): "No Timer" | "5 Minutes" | "10 Minutes" | "15 Minutes" | "30 Minutes" {
-  const validTimers = ["No Timer", "5 Minutes", "10 Minutes", "15 Minutes", "30 Minutes"] as const;
-  const isValid = validTimers.some((t) => t === timer);
-  return isValid ? timer as (typeof validTimers)[number] : "No Timer";
-}
-
 export async function generateQuiz(input: {
   document_id: string;
   title: string;
@@ -959,21 +928,9 @@ export async function generateQuiz(input: {
   quiz_mode?: "Practice Mode" | "Exam Mode";
   timer?: "No Timer" | "5 Minutes" | "10 Minutes" | "15 Minutes" | "30 Minutes";
 }): Promise<PracticeQuiz> {
-  // Map user-friendly values to backend API values
-  const apiInput = {
-    document_id: input.document_id,
-    title: input.title,
-    scope: input.scope,
-    question_count: input.question_count,
-    question_type: input.question_type ? mapQuizQuestionType(input.question_type) : "mcq",
-    difficulty: input.difficulty ? mapQuizDifficulty(input.difficulty) : "mixed",
-    quiz_mode: input.quiz_mode ? mapQuizMode(input.quiz_mode) : "Practice Mode",
-    timer: input.timer ? mapQuizTimer(input.timer) : "No Timer",
-  };
-  
   return apiFetch<PracticeQuiz>(
     "/api/study/quizzes/generate",
-    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(apiInput) },
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
     90_000,
   );
 }

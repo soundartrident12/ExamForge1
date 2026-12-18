@@ -8,12 +8,10 @@ response contracts.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
 
 Priority = Literal["High", "Medium", "Low"]
 TaskStatus = Literal["pending", "completed", "skipped"]
@@ -45,25 +43,6 @@ class StudyScope(BaseModel):
                 dict.fromkeys(item.strip() for item in items if item and item.strip())
             )
         return cleaned
-
-
-# ---------------------------------------------------------------------------
-# Study leaf dataclass (used by study_service and workspace_service)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class StudyLeaf:
-    unit_number: int
-    unit_title: str
-    topic_title: str
-    subtopic_title: str | None
-    unit_content: str
-    topic_subtopics: tuple[str, ...]
-
-    @property
-    def key(self) -> str:
-        return f"{self.unit_number}:{self.topic_title}:{self.subtopic_title or ''}"
 
 
 class StudyPlanGenerateRequest(BaseModel):
@@ -491,68 +470,8 @@ class FlashcardDeckOut(BaseModel):
     next_review_date: date | None = None
 
 
-# ---------------------------------------------------------------------------
-# Quiz question type definitions (NEW - for multiple question types)
-# ---------------------------------------------------------------------------
-
-
-class MCQQuestion(BaseModel):
-    """Multiple Choice Question with 4 options"""
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    id: str
-    type: Literal["mcq"] = "mcq"
-    text: str = Field(min_length=1, max_length=1000)
-    options: list[str] = Field(min_length=4, max_length=4)
-    correct_option: Literal["A", "B", "C", "D"]
-    explanation: str = Field(min_length=1, max_length=1000)
-    unit_number: int
-    topic_title: str | None = None
-    difficulty: Literal["easy", "medium", "hard"] = "medium"
-
-
-class TrueFalseQuestion(BaseModel):
-    """True or False question with 2 options"""
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    id: str
-    type: Literal["true_false"] = "true_false"
-    text: str = Field(min_length=1, max_length=1000)
-    options: list[str] = Field(min_length=2, max_length=2)  # ["True", "False"]
-    correct_option: Literal["A", "B"]  # A=True, B=False
-    explanation: str = Field(min_length=1, max_length=1000)
-    unit_number: int
-    topic_title: str | None = None
-    difficulty: Literal["easy", "medium", "hard"] = "medium"
-
-
-class FillBlankQuestion(BaseModel):
-    """Fill in the Blank question with text input"""
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    id: str
-    type: Literal["fill_blank"] = "fill_blank"
-    text: str = Field(min_length=1, max_length=1000)
-    options: list[str] = Field(default_factory=list)  # Empty for fill-in-the-blank
-    correct_option: str  # The correct answer text
-    accepted_answers: list[str] = Field(default_factory=list)  # Alternative accepted answers
-    explanation: str = Field(min_length=1, max_length=1000)
-    unit_number: int
-    topic_title: str | None = None
-    difficulty: Literal["easy", "medium", "hard"] = "medium"
-
-
-# Union type for all question types
-QuizQuestion = MCQQuestion | TrueFalseQuestion | FillBlankQuestion
-
-
-# ---------------------------------------------------------------------------
-# Quiz generation request/response (updated for multiple question types)
-# ---------------------------------------------------------------------------
-
-
-QuizQuestionType = Literal["mcq", "true_false", "fill_blank", "mixed"]
-QuizDifficulty = Literal["easy", "medium", "hard", "mixed"]
+QuizQuestionType = Literal["Multiple Choice Questions", "True or False", "Fill in the Blanks", "Mixed"]
+QuizDifficulty = Literal["Easy", "Medium", "Hard", "Mixed"]
 QuizMode = Literal["Practice Mode", "Exam Mode"]
 QuizTimer = Literal["No Timer", "5 Minutes", "10 Minutes", "15 Minutes", "30 Minutes"]
 
@@ -562,31 +481,27 @@ class QuizGenerateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     scope: StudyScope = Field(default_factory=StudyScope)
     question_count: int = Field(default=10, ge=1, le=30)
-    question_type: QuizQuestionType = "mcq"
-    difficulty: QuizDifficulty = "mixed"
+    question_type: QuizQuestionType = "Multiple Choice Questions"
+    difficulty: QuizDifficulty = "Mixed"
     quiz_mode: QuizMode = "Practice Mode"
     timer: QuizTimer = "No Timer"
 
 
-class QuizQuestionStorage(BaseModel):
-    """Unified quiz question for storage and API"""
+class QuizQuestion(BaseModel):
     id: str
-    type: Literal["mcq", "true_false", "fill_blank"]
     text: str
-    options: list[str]
-    correct_option: str  # For MCQ: "A"/"B"/"C"/"D", for True/False: "A"/"B", for Fill: answer text
-    accepted_answers: list[str] = []  # For fill-in-the-blank
+    options: list[str] = Field(min_length=4, max_length=4)
+    correct_option: Literal["A", "B", "C", "D"]
     explanation: str
     unit_number: int
     topic_title: str | None = None
-    difficulty: Literal["easy", "medium", "hard"] = "medium"
 
 
 class PracticeQuizOut(BaseModel):
     id: uuid.UUID
     document_id: uuid.UUID
     title: str
-    questions: list[Any]  # Will contain mixed question types
+    questions: list[QuizQuestion]
     generation_source: str
     quiz_mode: str = "Practice Mode"
     timer_seconds: int | None = None
@@ -604,7 +519,7 @@ class QuizAttemptCreateRequest(BaseModel):
         return {
             key: value.strip().upper()
             for key, value in values.items()
-            if value and value.strip()
+            if value and value.strip().upper() in {"A", "B", "C", "D"}
         }
 
 
@@ -623,7 +538,7 @@ class QuizAttemptOut(BaseModel):
     total: int
     percentage: float
     answers: dict[str, str]
-    results: list[dict[str, Any]]
+    results: list[QuizResultItem]
     submitted_at: datetime
     time_taken_seconds: int | None = None
     marked_for_review: list[str] = Field(default_factory=list)
@@ -686,25 +601,6 @@ class FlashcardAIDraft(BaseModel):
 
 
 class PracticeQuizAIDraft(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    questions: list[dict[str, Any]] = Field(min_length=1, max_length=30)
-
-
-# New AI draft models for each question type
-class MCQAIDraft(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    questions: list[dict[str, Any]] = Field(min_length=1, max_length=30)
-
-
-class TrueFalseAIDraft(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    questions: list[dict[str, Any]] = Field(min_length=1, max_length=30)
-
-
-class FillBlankAIDraft(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     questions: list[dict[str, Any]] = Field(min_length=1, max_length=30)

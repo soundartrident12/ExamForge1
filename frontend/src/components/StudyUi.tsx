@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   createContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useState,
@@ -12,7 +13,6 @@ import {
   type ReactNode,
 } from "react";
 import { getDocuments } from "@/lib/api";
-import { useAuth } from "@/components/AuthProvider";
 import type { DocumentResponse, StudyScope } from "@/lib/types";
 
 export function formatStudyDate(value: string): string {
@@ -67,7 +67,7 @@ export function useStudyDate(offsetDays = 0): string {
   );
 }
 
-export function useStudyDocumentsContext() {
+export function useStudyDocuments() {
   const [documents, setDocuments] = useState<DocumentResponse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -309,7 +309,6 @@ interface StudyDocumentsContextValue {
   documents: DocumentResponse[];
   loading: boolean;
   error: string | null;
-  refreshDocuments: () => Promise<() => void>;
 }
 
 const StudyDocumentsContext = createContext<StudyDocumentsContextValue | null>(null);
@@ -318,45 +317,20 @@ export function StudyDocumentsProvider({ children, value }: { children: ReactNod
   const [documents, setDocuments] = useState<DocumentResponse[]>(value);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { teacher } = useAuth();
 
-  const refreshDocuments = useCallback(async () => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    try {
-      const rows = await getDocuments(100);
-      if (!cancelled) {
-        setDocuments(rows);
-      }
-    } catch (loadError) {
-      if (!cancelled) {
-        setError(
-          loadError instanceof Error
-            ? loadError.message
-            : "Could not load your syllabus files.",
-        );
-      }
-    } finally {
-      if (!cancelled) setLoading(false);
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Fetch documents on mount and when teacher changes
   useEffect(() => {
     let cancelled = false;
-    const loadDocuments = async () => {
-      setLoading(true);
-      try {
-        const rows = await getDocuments(100);
+    setTimeout(() => {
+      if (!cancelled) setLoading(true);
+    }, 0);
+    getDocuments(100)
+      .then((rows) => {
         if (!cancelled) {
           setDocuments(rows);
           setError(null);
         }
-      } catch (loadError) {
+      })
+      .catch((loadError) => {
         if (!cancelled) {
           setError(
             loadError instanceof Error
@@ -364,22 +338,28 @@ export function StudyDocumentsProvider({ children, value }: { children: ReactNod
               : "Could not load your syllabus files.",
           );
         }
-      } finally {
+      })
+      .finally(() => {
         if (!cancelled) setLoading(false);
-      }
-    };
-    loadDocuments();
+      });
     return () => {
       cancelled = true;
     };
-  }, [teacher]);
+  }, []);
 
   return (
-    <StudyDocumentsContext.Provider value={{ documents, loading, error, refreshDocuments }}>
+    <StudyDocumentsContext.Provider value={{ documents, loading, error }}>
       {children}
     </StudyDocumentsContext.Provider>
   );
 }
 
-// Export both names for backward compatibility
-export { useStudyDocumentsContext as useStudyDocuments };
+export function useStudyDocumentsContext() {
+  const context = useContext(StudyDocumentsContext);
+  if (!context) {
+    throw new Error("useStudyDocumentsContext must be used within a StudyDocumentsProvider");
+  }
+  return context;
+}
+
+export { StudyDocumentsContext };

@@ -3,8 +3,6 @@
 import { createContext, useContext, useEffect, useState, ReactNode, useCallback } from "react";
 import type { StudyScope } from "@/lib/types";
 import { emptyScope } from "@/components/StudyUi";
-import { getDocumentOutline } from "@/lib/api";
-import type { OutlineUnit, OutlineTopic, OutlineSubtopic } from "@/lib/types";
 
 interface StudySelectionState {
   // Current selection
@@ -26,21 +24,9 @@ interface StudySelectionState {
   setScope: (scope: StudyScope) => void;
   clearSelection: () => void;
   loadDocumentData: (documentId: string) => Promise<void>;
-  clearStaleSelection: () => void;
 }
 
 const StudySelectionContext = createContext<StudySelectionState | null>(null);
-
-function transformOutlineUnits(units: OutlineUnit[]): Array<{ unit_number: number; title: string | null; topics: Array<{ title: string; subtopics: string[] }> }> {
-  return units.map((unit: OutlineUnit) => ({
-    unit_number: unit.unit_number,
-    title: unit.title,
-    topics: unit.topics.map((topic: OutlineTopic) => ({
-      title: topic.title,
-      subtopics: topic.subtopics.map((sub: OutlineSubtopic) => sub.title),
-    })),
-  }));
-}
 
 export function StudySelectionProvider({ children }: { children: ReactNode }) {
   const [scope, setScopeState] = useState<StudyScope>(emptyScope());
@@ -50,40 +36,26 @@ export function StudySelectionProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const clearStaleSelection = useCallback(() => {
-    setDocumentId(null);
-    setDocumentSubject(null);
-    setAvailableUnits([]);
-    setScopeState(emptyScope());
-    setError(null);
-    
-    // Clear localStorage for all possible document IDs
-    if (typeof window !== "undefined") {
-      // We can't iterate all localStorage keys easily, but we can clear the current document's key
-      // The actual documentId is now null, so we just ensure no stale data persists
-    }
-  }, []);
-
   // Load document outline when documentId changes
   const loadDocumentData = useCallback(async (docId: string) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await getDocumentOutline(docId);
-      setAvailableUnits(transformOutlineUnits(data.units || []));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to load document data";
-      setError(message);
-      setAvailableUnits([]);
-      
-      // If document not found (404) or access denied (403), clear the stale selection
-      if (message.includes("404") || message.includes("403") || message.includes("Not Found") || message.includes("Access denied")) {
-        clearStaleSelection();
+      const response = await fetch(`/api/documents/${docId}/outline`, {
+        credentials: "include",
+      });
+      if (!response.ok) {
+        throw new Error("Failed to load document outline");
       }
+      const data = await response.json();
+      setAvailableUnits(data.units || []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load document data");
+      setAvailableUnits([]);
     } finally {
       setLoading(false);
     }
-  }, [clearStaleSelection]);
+  }, []);
 
   const setDocument = useCallback((docId: string, subject?: string) => {
     setDocumentId(docId);
@@ -212,14 +184,6 @@ export function StudySelectionProvider({ children }: { children: ReactNode }) {
     }
   }, [documentId]);
 
-  // Clear stale selection when error indicates document access issue
-  useEffect(() => {
-    if (error && (error.includes("404") || error.includes("403") || error.includes("Not Found") || error.includes("Access denied"))) {
-      // Use setTimeout to avoid calling setState synchronously in effect
-      setTimeout(() => clearStaleSelection(), 0);
-    }
-  }, [error, clearStaleSelection]);
-
   const value: StudySelectionState = {
     scope,
     documentId,
@@ -234,7 +198,6 @@ export function StudySelectionProvider({ children }: { children: ReactNode }) {
     setScope,
     clearSelection,
     loadDocumentData,
-    clearStaleSelection,
   };
 
   return (

@@ -45,56 +45,6 @@ import {
 } from "@/lib/api";
 import type { NoteSection, StudyNote, StudyScope, VideoGenerationRequest, VideoGenerationJob, VideoDuration, VideoLanguage, VideoVoice, VideoAnimationStyle, DocumentResponse } from "@/lib/types";
 
-// Sanitize error messages to remove technical details
-function sanitizeErrorMessage(message: string): string {
-  if (!message) return "An unknown error occurred";
-  
-  // Remove file paths
-  message = message.replace(/[A-Za-z]:\\[^\s]*/g, "[path]");
-  message = message.replace(/\/[^\s]*/g, "[path]");
-  
-  // Remove Python traceback lines
-  message = message.replace(/Traceback \(most recent call last\):[\s\S]*/g, "");
-  message = message.replace(/File "[^"]*", line \d+/g, "");
-  message = message.replace(/^\s+at\s+.+$/gm, "");
-  
-  // Remove internal URLs
-  message = message.replace(/https?:\/\/[^\s]+/g, "[url]");
-  
-  // Remove tokens/keys
-  message = message.replace(/[A-Za-z0-9_-]{20,}/g, "[token]");
-  
-  // Common error patterns - replace with user-friendly messages
-  const errorPatterns: [RegExp, string][] = [
-    [/edge-tts failed.*403|WSServerHandshakeError.*403/, "Voice generation service temporarily unavailable. Trying alternative provider..."],
-    [/edge-tts failed|edge_tts.*failed/, "Voice generation failed. Please retry."],
-    [/FFmpeg.*failed|FFmpeg.*error/, "Video rendering failed. Please retry."],
-    [/FFprobe.*failed/, "Audio validation failed. Please retry."],
-    [/NotImplementedError/, "System compatibility issue. Please retry."],
-    [/timeout|timed out/i, "Operation timed out. Please retry."],
-    [/connection.*refused|network.*error|ECONNREFUSED/i, "Unable to connect to voice service. Please check your connection and retry."],
-    [/Unauthorized|401|Invalid token|expired/, "Your session has expired. Please log in again."],
-    [/Forbidden|403|access denied/i, "Access denied. Please check your permissions."],
-    [/Not Found|404/, "The requested resource was not found."],
-    [/empty file|empty audio|too short|silent/, "Generated audio was empty. Please retry."],
-    [/no audio stream|audio stream missing|narration missing/, "Audio narration could not be generated. Please retry."],
-    [/video.*empty|video.*missing/, "Video rendering produced no output. Please retry."],
-  ];
-  
-  for (const [pattern, friendly] of errorPatterns) {
-    if (pattern.test(message)) {
-      return friendly;
-    }
-  }
-  
-  // If message is very long, it's likely a traceback - return generic message
-  if (message.length > 200) {
-    return "An error occurred during video generation. Please try again.";
-  }
-  
-  return message;
-}
-
 export default function StudyNotesPage() {
   const { documents, loading: documentsLoading } = useStudyDocumentsContext();
   const { scope, documentId, setDocument, setUnit, setTopic, setSubtopic, setScope, loading: scopeLoading } = useStudySelection();
@@ -251,8 +201,7 @@ export default function StudyNotesPage() {
       // Start streaming progress
       await streamVideoProgress(job.job_id);
     } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : "Failed to start video generation";
-      const message = sanitizeErrorMessage(rawMessage);
+      const message = err instanceof Error ? err.message : "Failed to start video generation";
       setVideoError(message);
       pushToast(message, "error");
     } finally {
@@ -288,7 +237,7 @@ export default function StudyNotesPage() {
         if (data.status) {
           setVideoProgress(data.progress || 0);
           setVideoStage(data.stage || data.status);
-          if (data.error) setVideoError(sanitizeErrorMessage(data.error));
+          if (data.error) setVideoError(data.error);
         }
       } catch {
         // Ignore parse errors
@@ -300,7 +249,7 @@ export default function StudyNotesPage() {
         const data = JSON.parse(event.data);
         setVideoProgress(data.progress || 0);
         setVideoStage(data.stage || "Processing...");
-        if (data.error) setVideoError(sanitizeErrorMessage(data.error));
+        if (data.error) setVideoError(data.error);
         if (data.status === "ready" || data.status === "failed") {
           eventSource.close();
           // Fetch final status
@@ -329,11 +278,11 @@ export default function StudyNotesPage() {
         setVideoJob(job);
         setVideoProgress(job.progress);
         setVideoStage(job.current_stage);
-        if (job.error_message) setVideoError(sanitizeErrorMessage(job.error_message));
+        if (job.error_message) setVideoError(job.error_message);
 
         if (job.status === "ready" || job.status === "failed") {
           pushToast(
-            job.status === "ready" ? "Video generated successfully!" : `Video generation failed: ${sanitizeErrorMessage(job.error_message || "Unknown error")}`,
+            job.status === "ready" ? "Video generated successfully!" : `Video generation failed: ${job.error_message || "Unknown error"}`,
             job.status === "ready" ? "success" : "error"
           );
           break;
@@ -789,7 +738,7 @@ export default function StudyNotesPage() {
                     {videoError && (
                     <div className="flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">
                       <AlertCircle className="mt-0.5 size-4 shrink-0" />
-                      <span>{sanitizeErrorMessage(videoError)}</span>
+                      <span>{videoError}</span>
                     </div>
                   )}
 
@@ -830,7 +779,7 @@ export default function StudyNotesPage() {
           {videoError && (
             <div className="flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">
               <AlertCircle className="mt-0.5 size-4 shrink-0" />
-              <span>{sanitizeErrorMessage(videoError)}</span>
+              <span>{videoError}</span>
             </div>
           )}
 
@@ -911,7 +860,7 @@ export default function StudyNotesPage() {
                   <AlertCircle className="mt-0.5 size-4 shrink-0" />
                   <div>
                     <p className="font-medium">Generation failed</p>
-                    <p className="text-xs mt-1">{sanitizeErrorMessage(videoJob.error_message || "Unknown error")}</p>
+                    <p className="text-xs mt-1">{videoJob.error_message || "Unknown error"}</p>
                     <button
                       type="button"
                       className="mt-2 text-xs underline"
