@@ -138,7 +138,14 @@ async def lifespan(_: FastAPI):
     async with AsyncSessionLocal() as session:
         try:
             migrated = await storage_service.migrate_legacy_documents(session)
-            if any(migrated.values()):
+            if migrated.get("missing", 0) > 0:
+                db_recovered = await generation_service.recover_missing_documents(session)
+                if db_recovered:
+                    migrated["recovered"] = migrated.get("recovered", 0) + db_recovered
+                    migrated["missing"] = max(0, migrated["missing"] - db_recovered)
+            if migrated.get("missing", 0) > 0:
+                logger.warning("Storage migration summary: %s", migrated)
+            elif any(migrated.values()):
                 logger.info("Storage migration summary: %s", migrated)
         except Exception:  # noqa: BLE001 - never block startup on a migration
             logger.exception("Legacy storage migration failed; data preserved")

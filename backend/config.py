@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+asyncpg://qp_user:qp_pass@localhost:5432/question_paper_db"
     )
+    database_schema: str = ""
 
     # ------------------------------------------------------------ OpenRouter
     openrouter_api_key: str = ""

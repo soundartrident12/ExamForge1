@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   AnswerKeyResponse,
   AudioLesson,
   AudioLessonPage,
@@ -157,12 +157,18 @@ async function apiFetch<T>(
     }
     if (error instanceof DOMException && error.name === "AbortError") {
       throw new ApiError(
-        "The request timed out. The free AI model may be busy — please try again.",
+        "The request timed out. The free AI model may be busy â€” please try again.",
         408,
       );
     }
+    if (error instanceof TypeError) {
+      throw new ApiError(
+        `Cannot reach the backend at ${API_URL}. Check that the FastAPI server is running and that CORS allows this app origin.`,
+        0,
+      );
+    }
     throw new ApiError(
-      `Cannot reach the backend at ${API_URL}. Make sure the FastAPI server is running.`,
+      error instanceof Error ? error.message : "Unexpected request error.",
       0,
     );
   } finally {
@@ -660,6 +666,7 @@ export async function updateMindMap(
 export async function deleteMindMap(mapId: string): Promise<void> {
   await apiFetch<void>(`/api/study/mind-maps/${mapId}`, { method: "DELETE" }, 15_000);
 }
+
 
 export async function downloadMindMapFile(mapId: string): Promise<void> {
   await downloadStudyFile(

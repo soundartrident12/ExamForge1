@@ -374,3 +374,38 @@ def test_no_binary_columns_in_document_tables(client):
             return list(rows.all())
 
     assert client.portal.call(run) == []
+
+
+def test_storage_migration_is_idempotent_and_recovers_missing_files(client, sample_pdf_path):
+    from database import AsyncSessionLocal
+    from storage_service import migrate_legacy_documents
+
+    body = _upload(client, sample_pdf_path)
+    paper_id = _create_paper(client, body["document_id"])
+    assert _wait_for_ready(client, paper_id)["status"] == "ready"
+
+    async def run_migration() -> dict[str, int]:
+        async with AsyncSessionLocal() as session:
+            return await migrate_legacy_documents(session)
+
+    # Already-migrated papers must produce zero work and zero missing warnings.
+    first = client.portal.call(run_migration)
+    assert first == {"documents": 0, "papers": 0, "recovered": 0, "missing": 0}
+
+    # Remove the generated PDF from disk and verify DB-content recovery restores it.
+    rows = {
+        row.document_type: row
+        for row in _fetch_paper_documents(client, paper_id)
+        if row.is_current
+    }
+    pdf_path = resolve_relative(rows[QUESTION_PDF].relative_file_path)
+    pdf_path.unlink()
+    assert not pdf_path.exists()
+
+    second = client.portal.call(run_migration)
+    assert second["missing"] == 1
+
+    # Serving the PDF (or startup recovery) regenerates it from DB questions.
+    download = client.get(f"/api/papers/{paper_id}/download/pdf")
+    assert download.status_code == 200
+    assert download.content.startswith(b"%PDF")

@@ -901,6 +901,31 @@ async def ensure_pdfs(session: AsyncSession, paper: QuestionPaper) -> tuple[Path
     return q_path, a_path
 
 
+async def recover_missing_documents(session: AsyncSession) -> int:
+    """Regenerate missing PDF/DOCX files for ready papers from saved DB questions."""
+    papers = (
+        await session.execute(
+            select(QuestionPaper).where(QuestionPaper.status == "ready")
+        )
+    ).scalars().all()
+    recovered = 0
+    for paper in papers:
+        existing = await current_documents(session, paper.id)
+        missing_pdf_slots = sum(
+            1
+            for doc_type in (QUESTION_PDF, ANSWER_KEY_PDF)
+            if resolved_if_present(existing.get(doc_type)) is None
+        )
+        if missing_pdf_slots == 0:
+            continue
+        try:
+            await ensure_documents(session, paper)
+            recovered += missing_pdf_slots
+        except GenerationStateError:
+            continue
+    return recovered
+
+
 def _pdf_question_from_model(question: Question) -> ExamQuestionData:
     answer = question.answer
     return ExamQuestionData(

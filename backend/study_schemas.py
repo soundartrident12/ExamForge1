@@ -128,11 +128,13 @@ class MindMapNode(BaseModel):
     id: str = Field(min_length=1, max_length=120)
     parentId: str | None = None
     label: str = Field(min_length=1, max_length=255)
-    type: Literal["unit", "topic", "subtopic"] = "topic"
+    type: Literal["root", "unit", "topic", "subtopic"] = "topic"
     unit_number: int | None = Field(default=None, ge=1, le=50)
     topic_title: str | None = Field(default=None, max_length=255)
     position: dict[str, float] = Field(default_factory=lambda: {"x": 0, "y": 0})
     collapsed: bool = False
+    color: str | None = Field(default=None, max_length=32)
+    notes: str | None = Field(default=None, max_length=2000)
 
 
 MindMapType = Literal["Radial", "Tree", "Hierarchical"]

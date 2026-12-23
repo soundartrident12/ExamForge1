@@ -341,6 +341,17 @@ async def delete_paper_files(session: AsyncSession, paper: QuestionPaper) -> Non
 # ---------------------------------------------------------------------------
 
 
+def _test_artifacts_root() -> Path:
+    return (BASE_DIR / "test_artifacts" / "storage").resolve()
+
+
+def _is_test_artifact(path: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(_test_artifacts_root())
+    except OSError:
+        return False
+
+
 def _legacy_source(path_value: str | None) -> Path | None:
     if not path_value:
         return None
@@ -353,14 +364,22 @@ def _legacy_source(path_value: str | None) -> Path | None:
         return rooted.resolve()
     # Older rows may hold a path relative to the backend directory.
     legacy = (BASE_DIR / candidate).resolve()
-    return legacy if legacy.is_file() else None
+    if legacy.is_file():
+        return legacy
+    # Recover files that were written under test_artifacts/storage when tests
+    # previously shared the development database.
+    test_rooted = (_test_artifacts_root() / candidate).resolve()
+    return test_rooted if test_rooted.is_file() else None
 
 
-def _move_into(source: Path, target_dir: Path) -> Path:
+def _place_into(source: Path, target_dir: Path) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     if source.parent.resolve() == target_dir.resolve():
         return source
     destination = _unique_destination(target_dir, source.name)
+    if _is_test_artifact(source):
+        _atomic_write(destination, source.read_bytes())
+        return destination
     try:
         source.replace(destination)
         return destination
@@ -372,14 +391,30 @@ def _move_into(source: Path, target_dir: Path) -> Path:
         return destination
 
 
+def _restore_to_path(source: Path, destination: Path) -> Path:
+    if source.resolve() == destination.resolve():
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if _is_test_artifact(source):
+        _atomic_write(destination, source.read_bytes())
+        return destination
+    try:
+        source.replace(destination)
+        return destination
+    except OSError:
+        _atomic_write(destination, source.read_bytes())
+        remove_file(source)
+        return destination
+
+
 async def migrate_legacy_documents(session: AsyncSession) -> dict[str, int]:
     """Rewrite absolute paths and move existing files into the new layout.
 
-    Idempotent: rows that already have a relative path are skipped. Files that
-    cannot be found are left untouched and reported; nothing is deleted before
-    a successful move.
+    Idempotent: rows that already have a valid relative path and file on disk
+    are skipped without warnings. Missing files are recovered from legacy
+    locations when available, and reported once in the returned summary.
     """
-    summary = {"documents": 0, "papers": 0, "missing": 0}
+    summary = {"documents": 0, "papers": 0, "recovered": 0, "missing": 0}
 
     documents = (
         await session.execute(
@@ -390,19 +425,25 @@ async def migrate_legacy_documents(session: AsyncSession) -> dict[str, int]:
         source = _legacy_source(document.stored_path)
         if source is None:
             summary["missing"] += 1
-            logger.warning(
-                "Legacy syllabus file not found for document %s: %s",
-                document.id,
-                document.stored_path,
-            )
             continue
-        moved = _move_into(source, settings.syllabus_upload_dir)
+        moved = _place_into(source, settings.syllabus_upload_dir)
         document.stored_filename = moved.name
         document.relative_file_path = relative_to_root(moved)
         # Legacy mirror stays relative; never store absolute server paths.
         document.stored_path = document.relative_file_path
         document.mime_type = document.mime_type or PDF_MIME
         summary["documents"] += 1
+
+    current_rows = (
+        await session.execute(
+            select(PaperDocument)
+            .where(PaperDocument.is_current.is_(True))
+            .order_by(PaperDocument.version.desc())
+        )
+    ).scalars()
+    current_map: dict[tuple[uuid.UUID, str], PaperDocument] = {}
+    for row in current_rows:
+        current_map.setdefault((row.paper_id, row.document_type), row)
 
     papers = (
         await session.execute(
@@ -419,36 +460,45 @@ async def migrate_legacy_documents(session: AsyncSession) -> dict[str, int]:
         )
         changed = False
         for document_type, path_value in legacy_map:
-            source = _legacy_source(path_value)
+            existing = current_map.get((paper.id, document_type))
+            if existing is not None and resolved_if_present(existing) is not None:
+                # Already registered and present on disk; ensure legacy column matches.
+                if document_type == QUESTION_PDF:
+                    if paper.question_paper_pdf_path != existing.relative_file_path:
+                        paper.question_paper_pdf_path = existing.relative_file_path
+                elif paper.answer_key_pdf_path != existing.relative_file_path:
+                    paper.answer_key_pdf_path = existing.relative_file_path
+                continue
+
+            source = _legacy_source(path_value) or (
+                _legacy_source(existing.relative_file_path) if existing else None
+            )
             if source is None:
-                if path_value:
+                if path_value or existing is not None:
                     summary["missing"] += 1
-                    logger.warning(
-                        "Legacy generated file missing for paper %s: %s",
-                        paper.id,
-                        path_value,
-                    )
                 continue
-            existing = await current_document(session, paper.id, document_type)
-            if existing and resolve_document_path(existing.relative_file_path).is_file():
-                # Already registered; only make sure the legacy column is relative.
-                paper.question_paper_pdf_path = (
-                    existing.relative_file_path
-                    if document_type == QUESTION_PDF
-                    else paper.question_paper_pdf_path
-                )
-                paper.answer_key_pdf_path = (
-                    existing.relative_file_path
-                    if document_type == ANSWER_KEY_PDF
-                    else paper.answer_key_pdf_path
-                )
+
+            if existing is not None:
+                try:
+                    destination = resolve_document_path(existing.relative_file_path)
+                except StorageError:
+                    summary["missing"] += 1
+                    continue
+                _restore_to_path(source, destination)
+                existing.file_size = destination.stat().st_size
+                if document_type == QUESTION_PDF:
+                    paper.question_paper_pdf_path = existing.relative_file_path
+                else:
+                    paper.answer_key_pdf_path = existing.relative_file_path
+                summary["recovered"] += 1
                 continue
+
             target_dir = (
                 settings.question_paper_dir
                 if document_type == QUESTION_PDF
                 else settings.answer_key_dir
             )
-            moved = _move_into(source, target_dir)
+            moved = _place_into(source, target_dir)
             stored = stat_file(moved, document_type)
             await register_paper_document(
                 session,

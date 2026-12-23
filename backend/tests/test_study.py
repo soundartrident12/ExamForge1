@@ -1,4 +1,4 @@
-"""End-to-end tests for the additive STUDY module.
+﻿"""End-to-end tests for the additive STUDY module.
 
 These tests use the real FastAPI application and the configured test database.
 The existing EXAM tests remain untouched.
@@ -169,8 +169,9 @@ def test_study_mind_map_and_time_allocation(client, sample_pdf_path: Path) -> No
     assert len(mind_map["nodes"]) >= 4
     node_ids = [node["id"] for node in mind_map["nodes"]]
     assert len(node_ids) == len(set(node_ids))
-    assert all(node["type"] in {"unit", "topic", "subtopic"} for node in mind_map["nodes"])
-    assert {node["unit_number"] for node in mind_map["nodes"]} <= {1, 2}
+    assert all(node["type"] in {"root", "unit", "topic", "subtopic"} for node in mind_map["nodes"])
+    assert sum(1 for node in mind_map["nodes"] if node.get("parentId") is None) == 1
+    assert {node["unit_number"] for node in mind_map["nodes"] if node.get("parentId") is not None} <= {1, 2}
 
     nodes = mind_map["nodes"]
     nodes[0]["label"] = "Edited Unit"
@@ -521,3 +522,6 @@ def test_study_teacher_isolation(client, sample_pdf_path: Path) -> None:
 
     # Restore the shared pytest teacher for any later tests.
     assert client.post("/api/auth/logout").status_code == 204
+
+
+

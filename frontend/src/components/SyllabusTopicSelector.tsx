@@ -37,7 +37,11 @@ export function SyllabusTopicSelector({
   className,
   disabled = false,
 }: SyllabusTopicSelectorProps) {
-  const { setScope, setUnit, setTopic, setSubtopic, setDocument: contextSetDocument, loadDocumentData } = useStudySelection();
+  const { setScope: contextSetScope } = useStudySelection();
+  const applyScope = (next: StudyScope) => {
+    if (onChange) onChange(next);
+    else contextSetScope(next);
+  };
   const [activeDocumentId, setActiveDocumentId] = useState(documentId || "");
   const [outline, setOutline] = useState<DocumentOutline | null>(null);
   const [outlineLoading, setOutlineLoading] = useState(false);
@@ -49,6 +53,15 @@ export function SyllabusTopicSelector({
 
   // Track the previous document ID to detect actual changes
   const prevDocumentIdRef = useRef<string | null>(null);
+
+  // Sync when parent-controlled documentId changes (render-time adjustment).
+  const [lastPropDocId, setLastPropDocId] = useState<string | undefined>(documentId);
+  if (documentId !== lastPropDocId) {
+    setLastPropDocId(documentId);
+    if (documentId && documentId !== activeDocumentId) {
+      setActiveDocumentId(documentId);
+    }
+  }
 
   // Load outline when document changes
   useEffect(() => {
@@ -88,36 +101,36 @@ export function SyllabusTopicSelector({
   useEffect(() => {
     const prevDocId = prevDocumentIdRef.current;
     const currentDocId = activeDocumentId;
-    
+
     if (prevDocId !== currentDocId) {
       prevDocumentIdRef.current = currentDocId;
-      
-      // Reset dependent selections
       setSelectedUnitNumber(null);
       setExpandedUnits(new Set());
-      
-      // Notify context and parent
-      setScope(emptyScope());
-      onChange?.(emptyScope());
-      
-      if (onDocumentChange) {
+      setUnitSearch("");
+      setTopicSearch("");
+
+      // Only reset scope when this is a real user-driven change (not initial mount).
+      if (prevDocId !== null) {
+        applyScope(emptyScope());
+      }
+      if (onDocumentChange && currentDocId) {
         onDocumentChange(currentDocId);
       }
     }
-  }, [activeDocumentId, onChange, onDocumentChange, setScope]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDocumentId]);
 
   // Reset topic selection when unit changes
   useEffect(() => {
-    if (selectedUnitNumber !== null) {
-      const newScope: StudyScope = {
-        selected_units: [selectedUnitNumber],
-        selected_topics: {},
-        selected_subtopics: {},
-      };
-      setScope(newScope);
-      onChange?.(newScope);
-    }
-  }, [selectedUnitNumber, onChange, setScope]);
+    if (selectedUnitNumber === null) return;
+    const newScope: StudyScope = {
+      selected_units: [selectedUnitNumber],
+      selected_topics: {},
+      selected_subtopics: {},
+    };
+    applyScope(newScope);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedUnitNumber]);
 
   const selectedDocument = useMemo(
     () => documents.find((d) => d.document_id === activeDocumentId) ?? null,
@@ -171,8 +184,7 @@ export function SyllabusTopicSelector({
         [String(selectedUnitNumber)]: nextTopics,
       },
     };
-    setScope(newScope);
-    onChange?.(newScope);
+    applyScope(newScope);
   }
 
   function handleSubtopicSelect(topicTitle: string, subtopicTitle: string) {
@@ -190,8 +202,7 @@ export function SyllabusTopicSelector({
         [subKey]: nextSubtopics,
       },
     };
-    setScope(newScope);
-    onChange?.(newScope);
+    applyScope(newScope);
   }
 
   function clearAll() {
@@ -199,8 +210,7 @@ export function SyllabusTopicSelector({
     setExpandedUnits(new Set());
     setUnitSearch("");
     setTopicSearch("");
-    setScope(emptyScope());
-    onChange?.(emptyScope());
+    applyScope(emptyScope());
   }
 
   const hasSelection = useMemo(

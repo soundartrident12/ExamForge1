@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 
 from sqlalchemy.ext.asyncio import (
@@ -12,10 +13,18 @@ from sqlalchemy import text
 from config import settings
 from models import Base
 
+_SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_connect_args: dict[str, object] = {}
+if settings.database_schema:
+    if not _SCHEMA_RE.match(settings.database_schema):
+        raise ValueError(f"Invalid database_schema: {settings.database_schema!r}")
+    _connect_args["server_settings"] = {"search_path": settings.database_schema}
+
 engine = create_async_engine(
     settings.database_url,
     echo=False,
     pool_pre_ping=True,
+    connect_args=_connect_args,
 )
 
 AsyncSessionLocal = async_sessionmaker(
@@ -34,6 +43,13 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 async def init_db() -> None:
     settings.ensure_directories()
     async with engine.begin() as connection:
+        if settings.database_schema:
+            await connection.execute(
+                text(f'CREATE SCHEMA IF NOT EXISTS "{settings.database_schema}"')
+            )
+            await connection.execute(
+                text(f'SET LOCAL search_path TO "{settings.database_schema}"')
+            )
         await connection.run_sync(Base.metadata.create_all)
         # Lightweight forward-compatible migration for existing local databases.
         # create_all() only creates missing tables; it does not add new columns.

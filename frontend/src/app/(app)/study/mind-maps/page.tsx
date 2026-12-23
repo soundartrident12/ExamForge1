@@ -1,9 +1,9 @@
-"use client";
+﻿"use client";
 
 import { Brain, Loader2, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
-import { MindMapCanvas } from "@/components/MindMapCanvas";
+import { MindMapViewer } from "@/components/mind-map/MindMapViewer";
 import { RequireAuth } from "@/components/RequireAuth";
 import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useToast } from "@/components/ToastProvider";
@@ -12,7 +12,6 @@ import {
   StudyError,
   StudyField,
   StudyLoading,
-  emptyScope,
   studyButtonClass,
   studyInputClass,
   useStudyDocumentsContext,
@@ -20,27 +19,21 @@ import {
 import { useStudySelection } from "@/context/StudySelectionContext";
 import {
   deleteMindMap,
-  downloadMindMapFile,
   generateMindMap,
   getMindMaps,
-  updateMindMap,
 } from "@/lib/api";
-import type { MindMap, MindMapNode, MindMapType, MindMapDetailLevel, DocumentResponse } from "@/lib/types";
+import type { MindMap, DocumentResponse } from "@/lib/types";
 
 export default function MindMapsPage() {
   const { documents } = useStudyDocumentsContext();
-  const { scope, documentId, setDocument, setScope, loading: scopeLoading } = useStudySelection();
+  const { scope, documentId, setDocument, setScope } = useStudySelection();
   const { pushToast } = useToast();
   const [maps, setMaps] = useState<MindMap[]>([]);
   const [mapsLoading, setMapsLoading] = useState(true);
   const [mapsError, setMapsError] = useState<string | null>(null);
   const [selected, setSelected] = useState<MindMap | null>(null);
   const [title, setTitle] = useState("");
-  const [mapType, setMapType] = useState<MindMapType>("Hierarchical");
-  const [detailLevel, setDetailLevel] = useState<MindMapDetailLevel>("Intermediate");
   const [generating, setGenerating] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [regenerating, setRegenerating] = useState(false);
 
   const activeDocumentId = documentId || documents[0]?.document_id || "";
   const selectedDocument =
@@ -66,9 +59,7 @@ export default function MindMapsPage() {
       })
       .catch((loadError) => {
         if (!cancelled) {
-          setMapsError(
-            loadError instanceof Error ? loadError.message : "Could not load mind maps.",
-          );
+          setMapsError(loadError instanceof Error ? loadError.message : "Could not load mind maps.");
         }
       })
       .finally(() => {
@@ -81,6 +72,7 @@ export default function MindMapsPage() {
 
   async function handleGenerate(event: React.FormEvent) {
     event.preventDefault();
+    if (generating) return;
     if (!activeDocumentId) {
       pushToast("Choose a syllabus first.", "error");
       return;
@@ -91,56 +83,17 @@ export default function MindMapsPage() {
         document_id: activeDocumentId,
         title: title.trim() || defaultTitle || "Mind map",
         scope,
-        map_type: mapType,
-        detail_level: detailLevel,
       });
-      setMaps((current) => [created, ...current]);
+      setMaps((current) => [created, ...current.filter((m) => m.id !== created.id)]);
       setSelected(created);
-      pushToast("Interactive mind map generated and saved.", "success");
+      pushToast("Mind map generated and saved.", "success");
     } catch (generateError) {
       pushToast(
-        generateError instanceof Error
-          ? generateError.message
-          : "Could not generate the mind map.",
+        generateError instanceof Error ? generateError.message : "Could not generate the mind map.",
         "error",
       );
     } finally {
       setGenerating(false);
-    }
-  }
-
-  async function handleSave(input: { title: string; nodes: MindMapNode[] }) {
-    if (!selected) return;
-    if (!input.nodes.length) {
-      pushToast("Keep at least one node in the map.", "error");
-      return;
-    }
-    setSaving(true);
-    try {
-      const updated = await updateMindMap(selected.id, input);
-      setSelected(updated);
-      setMaps((current) => current.map((item) => (item.id === updated.id ? updated : item)));
-      pushToast("Mind map saved.", "success");
-    } catch (saveError) {
-      pushToast(
-        saveError instanceof Error ? saveError.message : "Could not save the mind map.",
-        "error",
-      );
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleExport() {
-    if (!selected) return;
-    try {
-      await downloadMindMapFile(selected.id);
-      pushToast("Mind map JSON exported.", "success");
-    } catch (exportError) {
-      pushToast(
-        exportError instanceof Error ? exportError.message : "Could not export the map.",
-        "error",
-      );
     }
   }
 
@@ -153,34 +106,7 @@ export default function MindMapsPage() {
       setSelected(null);
       pushToast("Mind map deleted.", "success");
     } catch (deleteError) {
-      pushToast(
-        deleteError instanceof Error ? deleteError.message : "Could not delete the map.",
-        "error",
-      );
-    }
-  }
-
-  async function handleRegenerate() {
-    if (!selected || !activeDocumentId) return;
-    setRegenerating(true);
-    try {
-      const regenerated = await generateMindMap({
-        document_id: activeDocumentId,
-        title: selected.title,
-        scope,
-        map_type: mapType,
-        detail_level: detailLevel,
-      });
-      setMaps((current) => current.map((item) => (item.id === selected.id ? regenerated : item)));
-      setSelected(regenerated);
-      pushToast("Mind map regenerated with AI.", "success");
-    } catch (regenError) {
-      pushToast(
-        regenError instanceof Error ? regenError.message : "Could not regenerate the mind map.",
-        "error",
-      );
-    } finally {
-      setRegenerating(false);
+      pushToast(deleteError instanceof Error ? deleteError.message : "Could not delete the map.", "error");
     }
   }
 
@@ -188,7 +114,7 @@ export default function MindMapsPage() {
     <RequireAuth>
       <DashboardShell
         title="Interactive Mind Maps"
-        description="Generate an editable map of your syllabus, drag branches into place, add your own ideas and save the result for later."
+        description="Generate a mind map from your syllabus, view it in fullscreen, and download as PNG or PDF."
       >
         <div className="space-y-4">
           <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
@@ -199,8 +125,7 @@ export default function MindMapsPage() {
               <div>
                 <h2 className="type-card-title text-foreground">Build a mind map</h2>
                 <p className="text-xs text-muted-foreground">
-                  Units become root branches, topics connect to units, and subtopics
-                  become leaves.
+                  Select a syllabus scope and generate a structured left-to-right concept map.
                 </p>
               </div>
             </div>
@@ -232,37 +157,16 @@ export default function MindMapsPage() {
                     maxLength={160}
                   />
                 </StudyField>
-                <StudyField label="Map type">
-                  <select
-                    className={studyInputClass}
-                    value={mapType}
-                    onChange={(event) => setMapType(event.target.value as MindMapType)}
-                  >
-                    <option value="Hierarchical">Hierarchical</option>
-                    <option value="Radial">Radial</option>
-                    <option value="Tree">Tree</option>
-                  </select>
-                </StudyField>
-                <StudyField label="Detail level">
-                  <select
-                    className={studyInputClass}
-                    value={detailLevel}
-                    onChange={(event) => setDetailLevel(event.target.value as MindMapDetailLevel)}
-                  >
-                    <option value="Basic">Basic</option>
-                    <option value="Intermediate">Intermediate</option>
-                    <option value="Advanced">Advanced</option>
-                  </select>
-                </StudyField>
-                <div className="lg:col-span-2">
+                <div className="lg:col-span-2 flex flex-wrap items-center gap-3">
                   <button type="submit" className={studyButtonClass} disabled={generating}>
-                    {generating ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-4 w-4" />
-                    )}
-                    {generating ? "Building the map…" : "Generate interactive map"}
+                    {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                    {generating ? "Generating mind map…" : "Generate interactive map"}
                   </button>
+                  {generating && (
+                    <p className="text-xs text-muted-foreground" aria-live="polite">
+                      Analyzing syllabus topics and building a structured map. This can take up to a minute.
+                    </p>
+                  )}
                 </div>
               </form>
             )}
@@ -285,7 +189,7 @@ export default function MindMapsPage() {
               <div className="mt-3">
                 <StudyEmpty
                   title="No mind maps yet"
-                  description="Generate a map above. Your edits and node positions are saved to your teacher account."
+                  description="Generate a map above. Your mind maps are saved to your teacher account."
                 />
               </div>
             ) : (
@@ -315,21 +219,15 @@ export default function MindMapsPage() {
 
           {selected ? (
             <section className="rounded-lg border border-border bg-card p-4 sm:p-5">
-              <MindMapCanvas
-                key={selected.id}
+              <MindMapViewer
+                key={`${selected.id}:${selected.updated_at}`}
                 map={selected}
-                saving={saving}
-                onSave={handleSave}
-                onExport={handleExport}
                 onDelete={handleDelete}
-                onRegenerate={handleRegenerate}
-                regenerating={regenerating}
               />
             </section>
           ) : (
             <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-4 py-3 text-xs text-muted-foreground">
-              Select a saved map to edit it. Unsaved node changes stay local until you
-              press &quot;Save changes&quot;.
+              Select a saved map to view it.
             </div>
           )}
         </div>

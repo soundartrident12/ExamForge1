@@ -8,6 +8,7 @@ teacher ownership check.
 from __future__ import annotations
 
 import math
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -20,6 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 import study_ai
+from ai_generator import AIError
+
+logger = logging.getLogger(__name__)
 from models import (
     Document,
     DocumentUnit,
@@ -675,134 +679,229 @@ async def delete_study_plan(
 
 def _node_id(prefix: str, *parts: str) -> str:
     raw = "-".join([prefix, *parts])
-    return re.sub(r"[^a-zA-Z0-9_-]+", "-", raw).strip("-")[:120] or prefix
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw).strip("-")
+    return cleaned[:120] or prefix
 
 
-def _mind_map_nodes(leaves: Sequence[StudyLeaf]) -> list[MindMapNode]:
+def _safe_label(value: object, fallback: str, limit: int = 120) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"\s+", " ", text)
+    return (text[:limit].strip() or fallback)
+
+
+def _mind_map_nodes(leaves: Sequence[StudyLeaf], *, subject_name: str = "Syllabus") -> list[MindMapNode]:
+    """Deterministic, syllabus-grounded fallback mind map (single central root)."""
     grouped: dict[int, dict[str, list[StudyLeaf]]] = {}
     unit_titles: dict[int, str] = {}
     for leaf in leaves:
-        grouped.setdefault(leaf.unit_number, {}).setdefault(
-            leaf.topic_title, []
-        ).append(leaf)
+        grouped.setdefault(leaf.unit_number, {}).setdefault(leaf.topic_title, []).append(leaf)
         unit_titles[leaf.unit_number] = leaf.unit_title
-    nodes: list[MindMapNode] = []
-    vertical = 40.0
-    for unit_number in sorted(grouped):
+
+    root_id = "root-subject"
+    nodes: list[MindMapNode] = [
+        MindMapNode(
+            id=root_id,
+            parentId=None,
+            label=_safe_label(subject_name, "Syllabus", 120),
+            type="root",
+            position={"x": 0, "y": 0},
+        )
+    ]
+
+    unit_numbers = sorted(grouped)
+    for unit_index, unit_number in enumerate(unit_numbers):
         unit_node_id = _node_id("unit", str(unit_number))
+        y = (unit_index - max(0, len(unit_numbers) - 1) / 2) * 220
         nodes.append(
             MindMapNode(
                 id=unit_node_id,
-                parentId=None,
-                label=unit_titles[unit_number] or f"Unit {unit_number}",
-                type="unit",
+                parentId=root_id,
+                label=_safe_label(unit_titles.get(unit_number) or f"Unit {unit_number}", f"Unit {unit_number}"),
+                type="topic",
                 unit_number=unit_number,
-                position={"x": 40, "y": vertical},
+                position={"x": 340, "y": float(y)},
             )
         )
         topics = grouped[unit_number]
-        topic_start = vertical - max(0, (len(topics) - 1) * 45)
-        for topic_index, (topic_title, topic_leaves) in enumerate(topics.items()):
-            topic_node_id = _node_id("topic", str(unit_number), str(topic_index))
-            topic_y = topic_start + topic_index * 150
+        topic_items = list(topics.items())
+        for topic_index, (topic_title, topic_leaves) in enumerate(topic_items):
+            topic_node_id = _node_id("topic", str(unit_number), str(topic_index), topic_title)
+            ty = y + (topic_index - max(0, len(topic_items) - 1) / 2) * 90
             nodes.append(
                 MindMapNode(
                     id=topic_node_id,
                     parentId=unit_node_id,
-                    label=topic_title,
-                    type="topic",
+                    label=_safe_label(topic_title, "Topic"),
+                    type="subtopic",
                     unit_number=unit_number,
-                    topic_title=topic_title,
-                    position={"x": 390, "y": topic_y},
+                    topic_title=_safe_label(topic_title, "Topic"),
+                    position={"x": 700, "y": float(ty)},
                 )
             )
-            subtopic_titles = list(
-                dict.fromkeys(
-                    leaf.subtopic_title
-                    for leaf in topic_leaves
-                    if leaf.subtopic_title
-                )
-            )
+            subtopic_titles = list(dict.fromkeys(
+                leaf.subtopic_title for leaf in topic_leaves if leaf.subtopic_title
+            ))
             if not subtopic_titles:
-                subtopic_titles = list(topic_leaves[0].topic_subtopics)
-            for sub_index, subtopic in enumerate(subtopic_titles[:10]):
+                subtopic_titles = [s for s in topic_leaves[0].topic_subtopics if str(s).strip()][:6]
+            for sub_index, subtopic in enumerate(subtopic_titles[:8]):
                 nodes.append(
                     MindMapNode(
-                        id=_node_id(
-                            "subtopic", str(unit_number), str(topic_index), str(sub_index)
-                        ),
+                        id=_node_id("subtopic", str(unit_number), str(topic_index), str(sub_index), subtopic),
                         parentId=topic_node_id,
-                        label=subtopic,
+                        label=_safe_label(subtopic, "Subtopic"),
                         type="subtopic",
                         unit_number=unit_number,
-                        topic_title=topic_title,
-                        position={"x": 740, "y": topic_y - 60 + sub_index * 34},
+                        topic_title=_safe_label(topic_title, "Topic"),
+                        position={"x": 1040, "y": float(ty - 40 + sub_index * 34)},
                     )
                 )
-        vertical += max(220.0, len(topics) * 150 + 80)
+    return nodes
+
+
+def _validate_mind_map_nodes(nodes: list[MindMapNode]) -> list[MindMapNode]:
+    if not nodes:
+        raise HTTPException(status_code=422, detail="Generated mind map was empty.")
+    if len(nodes) > 500:
+        nodes = nodes[:500]
+    ids: set[str] = set()
+    for node in nodes:
+        if node.id in ids:
+            raise HTTPException(status_code=422, detail="Generated mind map contains duplicate node IDs.")
+        ids.add(node.id)
+    by_id = {n.id: n for n in nodes}
+    roots = [n for n in nodes if not n.parentId]
+    if len(roots) != 1:
+        # keep first root, attach other roots to it
+        if not roots:
+            raise HTTPException(status_code=422, detail="Generated mind map is missing a central topic.")
+        primary = roots[0]
+        for n in nodes:
+            if n is not primary and not n.parentId:
+                n.parentId = primary.id
+                n.type = "topic" if n.type == "root" else n.type
+    for node in nodes:
+        if node.parentId and node.parentId not in by_id:
+            node.parentId = roots[0].id if roots else None
+        if node.parentId == node.id:
+            node.parentId = None
+        node.label = _safe_label(node.label, "Topic", 255)
+    # cycle check
+    for node in nodes:
+        seen: set[str] = set()
+        cur = node
+        guard = 0
+        while cur.parentId and guard < 600:
+            if cur.parentId in seen:
+                cur.parentId = roots[0].id if roots else None
+                break
+            seen.add(cur.parentId)
+            parent = by_id.get(cur.parentId)
+            if parent is None:
+                cur.parentId = roots[0].id if roots else None
+                break
+            cur = parent
+            guard += 1
+    # normalize root type
+    for n in nodes:
+        if not n.parentId:
+            n.type = "root"
     return nodes
 
 
 def _convert_ai_mindmap_to_nodes(
-    draft: MindMapAIDraft, leaves: Sequence[StudyLeaf]
+    draft: MindMapAIDraft, leaves: Sequence[StudyLeaf], *, subject_name: str = "Syllabus"
 ) -> list[MindMapNode]:
-    """Convert AI mind map draft to MindMapNode list with positions."""
+    """Convert AI mind map draft to a validated single-root node tree."""
     nodes: list[MindMapNode] = []
-    node_id_counter = 0
+    counter = 0
 
     def next_id(prefix: str) -> str:
-        nonlocal node_id_counter
-        node_id_counter += 1
-        return f"{prefix}-{node_id_counter}"
+        nonlocal counter
+        counter += 1
+        return f"{prefix}-{counter}"
 
-    # Central topic node
-    central_id = next_id("central")
-    nodes.append(
-        MindMapNode(
-            id=central_id,
-            parentId=None,
-            label=draft.central_topic,
-            type="unit",  # Using unit type for central node styling
-            unit_number=None,
-            topic_title=None,
-            position={"x": 400, "y": 200},
-        )
-    )
+    root_label = _safe_label(getattr(draft, "central_topic", None), subject_name, 120)
+    root_id = next_id("root")
+    nodes.append(MindMapNode(id=root_id, parentId=None, label=root_label, type="root", position={"x": 0, "y": 0}))
 
-    # Main concepts as first-level branches
-    y_offset = 100
-    for concept_index, concept in enumerate(draft.main_concepts):
-        concept_id = next_id("concept")
-        concept_y = y_offset + concept_index * 180
-        nodes.append(
-            MindMapNode(
-                id=concept_id,
-                parentId=central_id,
-                label=concept.get("label", f"Concept {concept_index + 1}"),
-                type="topic",
-                unit_number=concept.get("unit_number"),
-                topic_title=concept.get("topic_title"),
-                position={"x": 100, "y": concept_y},
-            )
-        )
+    concepts = list(getattr(draft, "main_concepts", []) or [])[:20]
+    if not concepts:
+        concepts = [{"label": leaf.topic_title, "children": [{"label": s} for s in leaf.topic_subtopics[:5]]} for leaf in leaves[:8]]
 
-        # Subtopics/children
-        children = concept.get("children", [])
-        for child_index, child in enumerate(children):
-            child_id = next_id("child")
-            nodes.append(
-                MindMapNode(
-                    id=child_id,
-                    parentId=concept_id,
-                    label=child.get("label", f"Subtopic {child_index + 1}"),
+    total = len(concepts)
+    for i, concept in enumerate(concepts):
+        if not isinstance(concept, dict):
+            concept = {"label": str(concept)}
+        label = _safe_label(concept.get("label") or concept.get("topic") or concept.get("name"), f"Concept {i+1}")
+        concept_id = next_id("topic")
+        side = -1 if i % 2 == 0 else 1
+        row = i // 2
+        y = (row - max(0, (total + 1) // 2 - 1) / 2) * 170 + (30 if side > 0 else 0)
+        x = 360 * side
+        nodes.append(MindMapNode(
+            id=concept_id,
+            parentId=root_id,
+            label=label,
+            type="topic",
+            unit_number=concept.get("unit_number") if isinstance(concept.get("unit_number"), int) else None,
+            topic_title=_safe_label(concept.get("topic_title"), label) if concept.get("topic_title") else label,
+            position={"x": float(x), "y": float(y)},
+        ))
+
+        children = concept.get("children") or concept.get("subtopics") or concept.get("points") or []
+        if not isinstance(children, list):
+            children = []
+        clean_children = []
+        for child in children[:12]:
+            if isinstance(child, dict):
+                child_label = child.get("label") or child.get("name") or child.get("title") or child.get("text")
+                grandchildren = child.get("children") or child.get("subtopics") or []
+            else:
+                child_label = str(child)
+                grandchildren = []
+            child_label = _safe_label(child_label, "", 120)
+            if not child_label:
+                continue
+            clean_children.append((child_label, grandchildren if isinstance(grandchildren, list) else []))
+
+        # Ensure some detail exists
+        if not clean_children:
+            for leaf in leaves:
+                if leaf.topic_title.lower() in label.lower() or label.lower() in leaf.topic_title.lower():
+                    clean_children = [(s, []) for s in leaf.topic_subtopics[:6]]
+                    break
+
+        for j, (child_label, grandchildren) in enumerate(clean_children[:10]):
+            child_id = next_id("sub")
+            cy = y + (j - max(0, len(clean_children[:10]) - 1) / 2) * 58
+            cx = x + (320 if x >= 0 else -320)
+            nodes.append(MindMapNode(
+                id=child_id,
+                parentId=concept_id,
+                label=child_label,
+                type="subtopic",
+                unit_number=concept.get("unit_number") if isinstance(concept.get("unit_number"), int) else None,
+                topic_title=label,
+                position={"x": float(cx), "y": float(cy)},
+            ))
+            for k, gc in enumerate((grandchildren or [])[:5]):
+                if isinstance(gc, dict):
+                    gc_label = gc.get("label") or gc.get("name") or gc.get("title") or gc.get("text")
+                else:
+                    gc_label = str(gc)
+                gc_label = _safe_label(gc_label, "", 120)
+                if not gc_label:
+                    continue
+                nodes.append(MindMapNode(
+                    id=next_id("leaf"),
+                    parentId=child_id,
+                    label=gc_label,
                     type="subtopic",
-                    unit_number=child.get("unit_number"),
-                    topic_title=child.get("topic_title"),
-                    position={"x": 500, "y": concept_y - 60 + child_index * 40},
-                )
-            )
+                    topic_title=label,
+                    position={"x": float(cx + (260 if x >= 0 else -260)), "y": float(cy + (k - 1) * 42)},
+                ))
 
-    return nodes
+    return _validate_mind_map_nodes(nodes)
 
 
 async def create_mind_map(
@@ -812,50 +911,64 @@ async def create_mind_map(
 ) -> MindMapOut:
     document = await load_study_document(session, payload.document_id, teacher_id)
     leaves = resolve_scope(document, payload.scope)
+    if not leaves:
+        raise HTTPException(status_code=422, detail="No syllabus content found for the selected scope.")
 
-    # Build context for AI generation
+    subject_name = document.subject_name or document.original_filename.rsplit(".", 1)[0] or "Syllabus"
     topic_summaries = "\n".join(
         f"Unit {leaf.unit_number} ({leaf.unit_title}): {leaf.topic_title}"
-        for leaf in leaves[:30]
+        + (f" ? subtopics: {', '.join(leaf.topic_subtopics[:8])}" if leaf.topic_subtopics else "")
+        for leaf in leaves[:40]
     )
-    source_excerpts = study_ai.select_context("\n\n".join(leaf.unit_content for leaf in leaves[:5])[:12000])
+    source_excerpts = study_ai.select_context("\n\n".join(leaf.unit_content for leaf in leaves[:6])[:12000])
 
-    # Generate mind map using AI with structured prompt
-    draft = await study_ai.generate_structured(
-        schema=MindMapAIDraft,
-        system=(
-            "You are an expert at creating structured educational mind maps from syllabus content. "
-            "Create a hierarchical mind map with a central topic, main concepts, subtopics, "
-            "definitions, keywords, examples, and relationships. "
-            "The map type determines the layout structure: "
-            "'Radial' = central topic with radiating branches, "
-            "'Tree' = top-down hierarchical tree, "
-            "'Hierarchical' = multi-level nested hierarchy. "
-            "Detail level controls depth: "
-            "'Basic' = main topics only, "
-            "'Intermediate' = topics + subtopics + key points, "
-            "'Advanced' = full depth with definitions, examples, relationships, applications. "
-            "Use ONLY the supplied syllabus content. Never invent topics. Return valid JSON only."
-        ),
-        human=(
-            f"Create a {payload.map_type} mind map with {payload.detail_level} detail level "
-            f"for these syllabus topics:\n{topic_summaries}\n\n"
-            f"SOURCE EXCERPTS:\n<source>\n{source_excerpts}\n</source>\n\n"
-            f"Return JSON with: "
-            f"central_topic (string), "
-            f"main_concepts (array of objects with: label, type, definition, keywords, examples, relationships, applications, children)"
-        ),
-        purpose=f"STUDY mind map generation ({payload.map_type}, {payload.detail_level})",
-    )
-
-    if draft is not None:
-        # Convert AI draft to MindMapNode structure
-        nodes = _convert_ai_mindmap_to_nodes(draft, leaves)
-        generation_source = "ai-assisted"
+    generator = study_ai.get_generator()
+    use_ai = generator.mode != "mock" and generator.is_configured
+    nodes: list[MindMapNode] | None = None
+    if use_ai:
+        try:
+            draft = await generator._invoke_with_retries(  # noqa: SLF001 - STUDY adapter needs real error surfacing
+                schema=MindMapAIDraft,
+                system=(
+                    "You are an expert educational mind-map designer. "
+                    "Create a clear hierarchical mind map from syllabus content only. "
+                    "Return strict JSON with: central_topic (string) and main_concepts (array). "
+                    "Each main concept must have: label (string), optional unit_number (int), optional topic_title (string), "
+                    "and children (array). Each child may have label and optional children. "
+                    "Rules: no markdown, no explanations, no duplicate labels in same branch, no empty labels, "
+                    "keep labels concise (max 8 words where possible), cover the selected syllabus topics, "
+                    "and produce a meaningful educational hierarchy. "
+                    f"Map type: {payload.map_type}. Detail level: {payload.detail_level}. "
+                    "For Basic include main concepts and key subtopics. "
+                    "For Intermediate include subtopics and important concepts. "
+                    "For Advanced include deeper subtopics/examples where present in syllabus."
+                ),
+                human=(
+                    f"Subject: {subject_name}\n"
+                    f"Create a {payload.map_type} mind map ({payload.detail_level} detail) for this selected syllabus scope.\n\n"
+                    f"TOPICS:\n{topic_summaries}\n\n"
+                    f"SOURCE EXCERPTS:\n<source>\n{source_excerpts}\n</source>\n\n"
+                    "Return only JSON."
+                ),
+                purpose=f"STUDY mind map generation ({payload.map_type}, {payload.detail_level})",
+                max_attempts=2,
+            )
+            nodes = _convert_ai_mindmap_to_nodes(draft, leaves, subject_name=subject_name)
+        except AIError as exc:
+            logger.warning("Mind map AI generation failed: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail=f"AI mind map generation failed: {exc}. Please try again.",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Unexpected mind map AI failure")
+            raise HTTPException(
+                status_code=503,
+                detail="AI mind map generation failed unexpectedly. Please try again.",
+            ) from exc
     else:
-        # Fallback to deterministic generation
-        nodes = _mind_map_nodes(leaves)
-        generation_source = "study-engine"
+        # No AI configured/mock mode: deterministic syllabus-grounded map.
+        nodes = _validate_mind_map_nodes(_mind_map_nodes(leaves, subject_name=subject_name))
 
     mind_map = MindMap(
         teacher_id=teacher_id,
@@ -914,10 +1027,8 @@ async def update_mind_map(
     if payload.title:
         mind_map.title = payload.title.strip()
     if payload.nodes is not None:
-        node_ids = [node.id for node in payload.nodes]
-        if len(node_ids) != len(set(node_ids)):
-            raise HTTPException(status_code=422, detail="Mind-map node ids must be unique")
-        mind_map.nodes = [node.model_dump(mode="json") for node in payload.nodes]
+        validated = _validate_mind_map_nodes(list(payload.nodes))
+        mind_map.nodes = [node.model_dump(mode="json") for node in validated]
     await session.commit()
     await session.refresh(mind_map)
     return _mind_map_out(mind_map)
@@ -931,6 +1042,7 @@ async def delete_mind_map(
     )
     await session.delete(mind_map)
     await session.commit()
+
 
 
 # ---------------------------------------------------------------------------
