@@ -509,3 +509,51 @@ canvas {
     break-before: page;
   }
 }
+
+/* Local theme for the connected learning views; preserves the global workspace theme. */
+.study-academic {
+  color-scheme: light;
+  --background: #fcfbf8;
+  --foreground: #28384b;
+  --card: #ffffff;
+  --card-foreground: #28384b;
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --muted: #f1f5f9;
+  --muted-foreground: #64748b;
+  --accent: #dbeafe;
+  --accent-foreground: #1e40af;
+  --border: #e2e8f0;
+  --input: #cbd5e1;
+  --ring: #2563eb;
+  --color-slate-50: #f8fafc;
+  --color-slate-100: #f1f5f9;
+  --color-slate-200: #e2e8f0;
+  --color-slate-300: #cbd5e1;
+  --color-slate-400: #94a3b8;
+  --color-slate-500: #64748b;
+  --color-slate-600: #475569;
+  --color-amber-100: #fef3c7;
+  --color-amber-400: #fbbf24;
+  --color-amber-600: #b45309;
+  --color-amber-700: #92400e;
+  --color-amber-800: #92400e;
+  --color-amber-900: #78350f;
+  --color-violet-100: #ede9fe;
+  --color-violet-500: #8b5cf6;
+  --color-violet-800: #5b21b6;
+}
+.study-goal-track {
+  appearance: none;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: #e2e8f0;
+}
+.study-goal-track::-webkit-progress-bar { background: #e2e8f0; }
+.study-goal-track::-webkit-progress-value { background: #2563eb; border-radius: 9999px; }
+.study-goal-track::-moz-progress-bar { background: #2563eb; border-radius: 9999px; }
+.study-academic nav [aria-current="page"] {
+  background: #dbeafe;
+  color: #1d4ed8;
+  box-shadow: inset 3px 0 #2563eb;
+}

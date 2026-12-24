@@ -1,4 +1,4 @@
-﻿import type {
+import type {
   AnswerKeyResponse,
   AudioLesson,
   AudioLessonPage,
@@ -7,6 +7,7 @@
   CreatePaperMetadata,
   DocumentOutline,
   DocumentResponse,
+  DocumentUpdateRequest,
   HealthResponse,
   PaperCreatedResponse,
   PaperDetail,
@@ -18,6 +19,7 @@
   QuestionUpdate,
   RegenerateResponse,
   SavedPattern,
+  SyllabusDependency,
   Teacher,
   TeacherUpdate,
   UploadMetadata,
@@ -44,6 +46,10 @@
   TimeAllocation,
   TimeAllocationInput,
   TimeAllocationItem,
+  LearningQuery,
+  LearningSnapshot,
+  LearningTopic,
+  RecallRating,
   TutorThread,
   TutorThreadPage,
   VideoGenerationJob,
@@ -57,12 +63,33 @@ const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").rep
 
 export class ApiError extends Error {
   status: number;
+  /** Parsed JSON error body, when the backend returned one (e.g. dependency details). */
+  payload?: unknown;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, payload?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.payload = payload;
   }
+}
+
+export function errorDependencies(error: unknown): SyllabusDependency[] {
+  if (!(error instanceof ApiError) || !error.payload || typeof error.payload !== "object") {
+    return [];
+  }
+  const rows = (error.payload as { dependencies?: unknown }).dependencies;
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter(
+      (row): row is SyllabusDependency =>
+        !!row &&
+        typeof row === "object" &&
+        typeof (row as SyllabusDependency).key === "string" &&
+        typeof (row as SyllabusDependency).label === "string" &&
+        typeof (row as SyllabusDependency).count === "number",
+    )
+    .map((row) => ({ key: row.key, label: row.label, count: row.count }));
 }
 
 interface ApiFetchOptions {
@@ -113,7 +140,7 @@ async function apiFetch<T>(
     const response = await fetch(`${API_URL}${path}`, {
       ...init,
       credentials: "include",
-      signal: controller.signal,
+      signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
       headers: {
         Accept: "application/json",
         ...(init.headers || {}),
@@ -123,13 +150,17 @@ async function apiFetch<T>(
 
     if (!response.ok) {
       let detail: string | null = null;
+      let payload: unknown;
       try {
-        const body = await response.json();
+        payload = await response.json();
+        const body = payload as {
+          detail?: string | { msg?: string; loc?: string[] }[];
+        };
         if (typeof body.detail === "string") {
           detail = body.detail;
         } else if (Array.isArray(body.detail)) {
           detail = body.detail
-            .map((item: { msg?: string; loc?: string[] }) => item.msg || "Invalid input")
+            .map((item) => item.msg || "Invalid input")
             .join("; ");
         }
       } catch {
@@ -144,7 +175,11 @@ async function apiFetch<T>(
           detail ?? "(no detail)",
         );
       }
-      throw new ApiError(describeApiFailure(response.status, detail), response.status);
+      throw new ApiError(
+        describeApiFailure(response.status, detail),
+        response.status,
+        payload,
+      );
     }
 
     if (response.status === 204) {
@@ -322,6 +357,13 @@ export async function getHealth(): Promise<HealthResponse> {
 export async function uploadSyllabus(
   file: File,
   metadata: UploadMetadata,
+  options: {
+    /** Persist as a draft awaiting preview/confirmation instead of immediately ready. */
+    review?: boolean;
+    /** Idempotency token: retrying the same upload reuses the same syllabus row. */
+    uploadToken?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<DocumentResponse> {
   const body = new FormData();
   body.append("file", file);
@@ -333,11 +375,44 @@ export async function uploadSyllabus(
   if (metadata.institution_name) body.append("institution_name", metadata.institution_name);
   if (metadata.exam_title) body.append("exam_title", metadata.exam_title);
   if (metadata.logo) body.append("logo", metadata.logo);
+  if (options.uploadToken) body.append("upload_token", options.uploadToken);
+  if (options.review) body.append("review", "true");
   body.append("max_marks", "90");
 
   return apiFetch<DocumentResponse>(
     "/api/upload",
-    { method: "POST", body },
+    { method: "POST", body, signal: options.signal },
+    300_000,
+  );
+}
+
+export async function updateSyllabus(
+  documentId: string,
+  input: DocumentUpdateRequest,
+): Promise<DocumentResponse> {
+  return apiFetch<DocumentResponse>(
+    `/api/syllabus/${documentId}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
+    30_000,
+  );
+}
+
+export async function confirmSyllabus(documentId: string): Promise<DocumentResponse> {
+  return apiFetch<DocumentResponse>(
+    `/api/syllabus/${documentId}/confirm`,
+    { method: "POST" },
+    30_000,
+  );
+}
+
+export async function extractSyllabus(documentId: string): Promise<DocumentResponse> {
+  return apiFetch<DocumentResponse>(
+    `/api/syllabus/${documentId}/extract`,
+    { method: "POST" },
     300_000,
   );
 }
@@ -582,6 +657,16 @@ export async function generateStudyPlan(input: StudyPlanInput): Promise<StudyPla
   );
 }
 
+export function getLearningSnapshot(input: LearningQuery, signal?: AbortSignal) {
+  return apiFetch<LearningSnapshot>("/api/study/learning/snapshot",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input), signal }, 45_000);
+}
+
+export function saveRecall(input: LearningQuery & LearningTopic & { request_id: string; previous_id?: string; rating: RecallRating }) {
+  return apiFetch<{ due_at: string }>("/api/study/learning/recall",
+    { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) }, 45_000);
+}
+
 export async function getStudyPlans(limit = 50): Promise<StudyPlanSummary[]> {
   return apiFetch<StudyPlanSummary[]>(
     `/api/study/plans?limit=${limit}`,
@@ -613,6 +698,8 @@ export async function updateStudyTask(
     scheduled_date?: string;
     target_minutes?: number;
     notes?: string | null;
+    start_minute?: number;
+    start_session?: boolean;
   },
 ): Promise<StudyPlan> {
   return apiFetch<StudyPlan>(
@@ -664,7 +751,7 @@ export async function updateMindMap(
 }
 
 export async function deleteMindMap(mapId: string): Promise<void> {
-  await apiFetch<void>(`/api/study/mind-maps/${mapId}`, { method: "DELETE" }, 15_000);
+  await apiFetch<void>(`/api/study/mind-maps/${encodeURIComponent(mapId)}`, { method: "DELETE" }, 15_000);
 }
 
 
@@ -826,7 +913,7 @@ export async function generateNote(input: NoteInput): Promise<StudyNote> {
   return apiFetch<StudyNote>(
     "/api/study/notes/generate",
     { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
-    120_000,
+    input.scope ? 1_200_000 : 120_000,
   );
 }
 
@@ -854,8 +941,10 @@ export async function updateNote(
 }
 
 export async function deleteNote(noteId: string): Promise<void> {
-  await apiFetch<void>(`/api/study/notes/${noteId}`, { method: "DELETE" }, 15_000);
+  await apiFetch<void>(`/api/study/notes/${encodeURIComponent(noteId)}`, { method: "DELETE" }, 15_000);
 }
+
+export const deleteStudyNote = deleteNote;
 
 export async function downloadNoteFile(
   noteId: string,
@@ -912,18 +1001,20 @@ export async function reviewFlashcard(
 ): Promise<FlashcardDeck> {
   return apiFetch<FlashcardDeck>(
     `/api/study/flashcard-decks/${deckId}/cards/${encodeURIComponent(cardId)}`,
-    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify({ rating }) },
+    { method: "PATCH", headers: STUDY_JSON, body: JSON.stringify({ rating, request_id: globalThis.crypto?.randomUUID?.() }) },
     20_000,
   );
 }
 
 export async function deleteFlashcardDeck(deckId: string): Promise<void> {
   await apiFetch<void>(
-    `/api/study/flashcard-decks/${deckId}`,
+    `/api/study/flashcard-decks/${encodeURIComponent(deckId)}`,
     { method: "DELETE" },
     15_000,
   );
 }
+
+export const deleteFlashcardSet = deleteFlashcardDeck;
 
 export async function generateQuiz(input: {
   document_id: string;
@@ -938,7 +1029,7 @@ export async function generateQuiz(input: {
   return apiFetch<PracticeQuiz>(
     "/api/study/quizzes/generate",
     { method: "POST", headers: STUDY_JSON, body: JSON.stringify(input) },
-    90_000,
+    180_000,
   );
 }
 
@@ -951,7 +1042,7 @@ export async function getQuiz(quizId: string): Promise<PracticeQuiz> {
 }
 
 export async function deleteQuiz(quizId: string): Promise<void> {
-  await apiFetch<void>(`/api/study/quizzes/${quizId}`, { method: "DELETE" }, 15_000);
+  await apiFetch<void>(`/api/study/quizzes/${encodeURIComponent(quizId)}`, { method: "DELETE" }, 15_000);
 }
 
 export async function submitQuizAttempt(
@@ -997,10 +1088,11 @@ export function documentFileUrl(documentId: string): string {
 
 export async function getDocumentOutline(
   documentId: string,
+  signal?: AbortSignal,
 ): Promise<DocumentOutline> {
   return apiFetch<DocumentOutline>(
     `/api/documents/${documentId}/outline`,
-    {},
+    { signal },
     45_000,
   );
 }

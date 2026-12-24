@@ -1,460 +1,263 @@
-"use client";
+﻿"use client";
 
-import {
-  Check,
-  Circle,
-  Loader2,
-  RefreshCw,
-  Save,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { BookOpen, Brain, ChevronRight, History, Layers, ListChecks, RefreshCw } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
-import { RequireAuth } from "@/components/RequireAuth";
-import { useToast } from "@/components/ToastProvider";
-import {
-  StudyDocumentSelect,
-  StudyEmpty,
-  StudyError,
-  StudyField,
-  StudyLoading,
-  UnitScopePicker,
-  emptyScope,
-  formatStudyDate,
-  studyButtonClass,
-  studyInputClass,
-  studySecondaryButtonClass,
-  useStudyDate,
-  useStudyDocuments,
-} from "@/components/StudyUi";
-import {
-  deleteRevisionPlan,
-  generateRevisionPlan,
-  getRevisionPlans,
-  updateRevisionItem,
-} from "@/lib/api";
-import type { RevisionItem, RevisionPlan } from "@/lib/types";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { StudyError, StudyLoading } from "@/components/StudyUi";
+import { useAuth } from "@/components/AuthProvider";
+import { applyLearningTopic, cardClass, fieldClass, primaryClass, referenceKey, secondaryClass, serifClass, topicLabel, useLearningSnapshot } from "@/components/learning/shared";
+import { getFlashcardDecks, getMindMaps, getNotes, getQuizzes, getRevisionPlans, saveRecall, updateRevisionItem } from "@/lib/api";
+import { useStudySelection } from "@/context/StudySelectionContext";
+import type { LearningSnapshot, RecallItem, RecallRating, RevisionPlan } from "@/lib/types";
 
-export default function RevisionPlannerPage() {
-  const { documents, loading: documentsLoading, error: documentsError } =
-    useStudyDocuments();
-  const { pushToast } = useToast();
-  const [rows, setRows] = useState<RevisionPlan[]>([]);
-  const [rowsLoading, setRowsLoading] = useState(true);
-  const [rowsError, setRowsError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<RevisionPlan | null>(null);
-  const [notesDraft, setNotesDraft] = useState<Record<string, string>>({});
-  const [busyItem, setBusyItem] = useState<string | null>(null);
-  const [generating, setGenerating] = useState(false);
+const ratings: [RecallRating, string][] = [["Again", "10 min"], ["Hard", "1 day"], ["Good", "3 days"], ["Easy", "7 days"]];
+const labels: Record<RecallItem["status"], string> = {
+  Overdue: "bg-red-100 text-red-800",
+  "Due Today": "bg-amber-100 text-amber-900",
+  "Weak Topic": "bg-violet-100 text-violet-800",
+  Upcoming: "bg-blue-100 text-blue-800",
+  Completed: "bg-green-100 text-green-800",
+};
+const ready = (item: RecallItem) => ["Overdue", "Due Today", "Weak Topic"].includes(item.status);
+const reviewDate = (value: string) => new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const resources = [
+  { id: "note", label: "Open AI Notes", path: "/study/notes", icon: BookOpen },
+  { id: "map", label: "View Mind Map", path: "/study/mind-maps", icon: Brain },
+  { id: "deck", label: "Practice Flashcards", path: "/study/flashcards", icon: Layers },
+  { id: "quiz", label: "Take Quiz", path: "/study/quizzes", icon: ListChecks },
+] as const;
 
-  const [documentId, setDocumentId] = useState("");
-  const [title, setTitle] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const today = useStudyDate();
-  const defaultEndDate = useStudyDate(6);
-  const effectiveStartDate = startDate || today;
-  const effectiveEndDate = endDate || defaultEndDate;
-  const [scope, setScope] = useState(emptyScope());
+export default function SmartRevisionPage() {
+  const { teacher } = useAuth();
+  const selection = useStudySelection();
+  if (selection.loading) {
+    return <DashboardShell academic title="Smart Revision">
+      <StudySelectionBar />
+      <StudyLoading label="Restoring your study selection..." />
+    </DashboardShell>;
+  }
+  return <RevisionWorkspace key={teacher?.id + ":" + selection.documentId}
+    sessionKey={"examforge:recall-session:" + teacher?.id + ":" + selection.documentId} />;
+}
 
-  const activeDocumentId = documentId || documents[0]?.document_id || "";
-  const selectedDocument =
-    documents.find((item) => item.document_id === activeDocumentId) ?? null;
-  const defaultTitle = selectedDocument
-    ? `${selectedDocument.subject_name || "Syllabus"} revision cycle`
-    : "";
+function restoreSession(key: string): { focus?: string; practice?: boolean; revealed?: boolean } {
+  try {
+    return JSON.parse(sessionStorage.getItem(key) || "{}");
+  } catch { return {}; }
+}
+
+function RevisionWorkspace({ sessionKey }: { sessionKey: string }) {
+  const [initial] = useState(() => restoreSession(sessionKey));
+  const [practice, setPractice] = useState(() => initial.practice || (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("practice") === "1"));
+  const [focus, setFocus] = useState(initial.focus || "");
+  const [revealed, setRevealed] = useState(!!initial.revealed);
+  const [filter, setFilter] = useState<"ready" | "all">("ready");
+  const [drawer, setDrawer] = useState<"queue" | "history" | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [navigating, setNavigating] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const pending = useRef<{ key: string; id: string } | null>(null);
+  const router = useRouter();
+  const { selection, data, error, loading, refresh, timezone } = useLearningSnapshot("revision", "week", practice);
 
   useEffect(() => {
-    let cancelled = false;
-    void getRevisionPlans(100)
-      .then((items) => {
-        if (!cancelled) {
-          setRows(items);
-          const deepLink =
-            typeof window === "undefined"
-              ? null
-              : new URLSearchParams(window.location.search).get("revision");
-          if (deepLink) {
-            const found = items.find((item) => item.id === deepLink);
-            if (found) selectPlan(found);
-          }
-        }
-      })
-      .catch((loadError) => {
-        if (!cancelled) {
-          setRowsError(
-            loadError instanceof Error
-              ? loadError.message
-              : "Could not load revision plans.",
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setRowsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    try { sessionStorage.setItem(sessionKey, JSON.stringify({ focus, practice, revealed })); } catch { /* Optional browser storage. */ }
+  }, [sessionKey, focus, practice, revealed]);
 
-  function selectPlan(plan: RevisionPlan) {
-    setSelected(plan);
-    setNotesDraft(
-      Object.fromEntries(plan.items.map((item) => [item.id, item.notes || ""])),
-    );
+  const queue = data?.queue || [];
+  const due = queue.filter(ready);
+  const visible = filter === "ready" ? due : queue;
+  const active = visible.find((item) => referenceKey(item) === focus) || visible[0];
+  const showAnswer = !!active && revealed && focus === referenceKey(active);
+  const next = queue.filter((item) => !ready(item)).map((item) => item.due_at).sort()[0];
+  useEffect(() => {
+    if (!next) return;
+    const wait = new Date(next).getTime() - Date.now();
+    const handle = window.setTimeout(refresh, Math.max(1000, Math.min(wait + 500, 900_000)));
+    return () => window.clearTimeout(handle);
+  }, [next, refresh]);
+
+  function pick(item: RecallItem) {
+    setFocus(referenceKey(item));
+    setRevealed(false);
+    setFeedback("");
+    setActionError("");
+    setDrawer(null);
   }
 
-  async function handleGenerate(event: React.FormEvent) {
-    event.preventDefault();
-    if (!activeDocumentId) {
-      pushToast("Choose a syllabus first.", "error");
+  async function rate(rating: RecallRating) {
+    if (!active || saving || loading || !showAnswer) return;
+    setSaving(true);
+    setActionError("");
+    const key = referenceKey(active) + ":" + (active.previous_id || "") + ":" + rating;
+    if (pending.current?.key !== key) pending.current = { key, id: crypto.randomUUID() };
+    try {
+      const result = await saveRecall({
+        document_id: selection.documentId, scope: selection.scope, period: "week", view: "revision", timezone, practice,
+        unit_number: active.unit_number, topic_title: active.topic_title, subtopic_title: active.subtopic_title,
+        previous_id: active.previous_id, request_id: pending.current.id, rating,
+      });
+      pending.current = null;
+      const following = due.find((item) => referenceKey(item) !== referenceKey(active));
+      setFilter("ready");
+      setFocus(following ? referenceKey(following) : "");
+      setRevealed(false);
+      setFeedback("Review saved. Next recall " + reviewDate(result.due_at) + ".");
+      refresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not save the rating.");
+    } finally { setSaving(false); }
+  }
+
+  async function openResource(resource: (typeof resources)[number]) {
+    if (!active || navigating) return;
+    const doc = selection.documentId;
+    setNavigating(true);
+    setActionError("");
+    let savedId: string | undefined;
+    const title = active.subtopic_title || active.topic_title;
+    try {
+      if (resource.id === "note") {
+        const notes = await getNotes(100);
+        savedId = notes.find((note) => note.document_id === doc && note.unit_number === active.unit_number &&
+          note.topic_title === title && (!active.subtopic_title || note.sections.some((section) => section.heading.includes(active.topic_title + " / " + title))))?.id;
+      } else if (resource.id === "map" && !active.subtopic_title) {
+        const maps = await getMindMaps(100);
+        savedId = maps.find((map) => {
+          const topics = map.nodes.filter((node) => node.type === "topic");
+          return map.document_id === doc && topics.length > 0 && topics.every((node) => node.unit_number === active.unit_number && node.topic_title === title);
+        })?.id;
+      } else if (resource.id === "deck" && !active.subtopic_title) {
+        const decks = await getFlashcardDecks(100);
+        savedId = decks.find((deck) => deck.document_id === doc && deck.cards.length > 0 &&
+          deck.cards.every((card) => card.front.includes(title) && card.source.includes("Unit " + active.unit_number + " ·")))?.id;
+      } else if (resource.id === "quiz" && !active.subtopic_title) {
+        const quizzes = await getQuizzes(100);
+        savedId = quizzes.find((quiz) => quiz.document_id === doc && quiz.questions.length > 0 &&
+          quiz.questions.every((q) => q.unit_number === active.unit_number && q.topic_title === title))?.id;
+      }
+    } catch { /* The destination can still generate the exact selected material. */ }
+    if (!applyLearningTopic(selection, active)) {
+      setActionError("This topic no longer exists in the extracted outline.");
+      setNavigating(false);
       return;
     }
-    if (effectiveEndDate < effectiveStartDate) {
-      pushToast("The end date must be on or after the start date.", "error");
-      return;
-    }
-    setGenerating(true);
-    try {
-      const created = await generateRevisionPlan({
-        document_id: activeDocumentId,
-        title: title.trim() || defaultTitle || "Revision plan",
-        start_date: effectiveStartDate,
-        end_date: effectiveEndDate,
-        scope,
-      });
-      setRows((current) => [created, ...current]);
-      selectPlan(created);
-      pushToast("Revision plan generated and saved.", "success");
-    } catch (generateError) {
-      pushToast(
-        generateError instanceof Error
-          ? generateError.message
-          : "Could not generate the revision plan.",
-        "error",
-      );
-    } finally {
-      setGenerating(false);
-    }
+    router.push(resource.path + (savedId ? "?" + resource.id + "=" + encodeURIComponent(savedId) : ""));
   }
 
-  async function handleToggle(item: RevisionItem) {
-    if (!selected) return;
-    setBusyItem(item.id);
-    try {
-      const updated = await updateRevisionItem(selected.id, item.id, {
-        completed: !item.completed,
-      });
-      selectPlan(updated);
-      setRows((current) =>
-        current.map((row) => (row.id === updated.id ? updated : row)),
-      );
-    } catch (updateError) {
-      pushToast(
-        updateError instanceof Error
-          ? updateError.message
-          : "Could not update the revision item.",
-        "error",
-      );
-    } finally {
-      setBusyItem(null);
-    }
-  }
-
-  async function handleNoteSave(item: RevisionItem) {
-    if (!selected) return;
-    setBusyItem(item.id);
-    try {
-      const updated = await updateRevisionItem(selected.id, item.id, {
-        notes: notesDraft[item.id]?.trim() || null,
-      });
-      selectPlan(updated);
-      setRows((current) =>
-        current.map((row) => (row.id === updated.id ? updated : row)),
-      );
-      pushToast("Revision note saved.", "success");
-    } catch (updateError) {
-      pushToast(
-        updateError instanceof Error
-          ? updateError.message
-          : "Could not save the note.",
-        "error",
-      );
-    } finally {
-      setBusyItem(null);
-    }
-  }
-
-  async function handleDelete() {
-    if (!selected) return;
-    if (!window.confirm(`Delete “${selected.title}”? This cannot be undone.`)) return;
-    try {
-      await deleteRevisionPlan(selected.id);
-      setRows((current) => current.filter((item) => item.id !== selected.id));
-      setSelected(null);
-      pushToast("Revision plan deleted.", "success");
-    } catch (deleteError) {
-      pushToast(
-        deleteError instanceof Error ? deleteError.message : "Could not delete.",
-        "error",
-      );
-    }
-  }
-
-  const grouped = useMemo(() => {
-    const groups = new Map<string, RevisionItem[]>();
-    for (const item of selected?.items ?? []) {
-      const list = groups.get(item.revision_date) ?? [];
-      list.push(item);
-      groups.set(item.revision_date, list);
-    }
-    return [...groups.entries()].sort(([left], [right]) => left.localeCompare(right));
-  }, [selected]);
-
-  return (
-    <RequireAuth>
-      <DashboardShell
-        title="Revision Planner"
-        description="Create spaced review and practice passes across your topics. Tick items off as you recall them and keep notes for the next pass."
-      >
-        <div className="space-y-4">
-          <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
-            <div className="flex items-center gap-2">
-              <span className="grid h-9 w-9 place-items-center rounded-lg bg-muted text-foreground">
-                <RefreshCw className="h-4 w-4" />
-              </span>
+  const queuePanel = <QueueList queue={visible} active={active} filter={filter} onFilter={setFilter} onPick={pick} />;
+  return <DashboardShell academic title="Smart Revision" actions={<>
+    <button className={secondaryClass + " min-[850px]:hidden"} onClick={() => setDrawer("queue")}><ListChecks className="size-4" /> Queue</button>
+    <button className={secondaryClass} onClick={() => setDrawer("history")}><History className="size-4" /> History</button>
+  </>}>
+    <StudySelectionBar />
+    {error && <div className="mb-4 space-y-2"><StudyError message={error} /><button className={secondaryClass} onClick={refresh}>Try again</button></div>}
+    {actionError && <div className="mb-4 space-y-2"><StudyError message={actionError} /><button className={secondaryClass} onClick={refresh}>Refresh queue</button></div>}
+    {loading && !data && <StudyLoading label="Loading your revision queue..." />}
+    <div className="grid items-start gap-5 min-[850px]:grid-cols-[minmax(230px,1fr)_minmax(0,2fr)]">
+      <aside className={cardClass + " hidden min-[850px]:block"}>{queuePanel}</aside>
+      <section className={cardClass + " min-h-80 p-5 sm:p-7"} aria-label="Active recall">
+        {feedback && <p className="mb-4 rounded-md bg-green-50 px-3 py-2 text-sm text-green-800" role="status">{feedback}</p>}
+        {active ? <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-semibold text-blue-700">Recall {visible.findIndex((item) => referenceKey(item) === referenceKey(active)) + 1} of {visible.length}</p>
+            <span className={"rounded-md px-2 py-1 text-xs font-semibold " + labels[active.status]}>{active.status}</span>
+          </div>
+          <h2 className={serifClass + " mt-5 whitespace-pre-line break-words text-2xl leading-snug sm:text-3xl"}>{active.question}</h2>
+          <p className="mt-3 text-sm text-slate-600">Unit {active.unit_number} · {topicLabel(active)}</p>
+          {!!active.options?.length && <ol aria-label="Quiz options" className="mt-4 grid gap-2 text-sm text-[#414F60] sm:grid-cols-2">
+            {active.options.map((option, index) => <li key={index} className="min-w-0 break-words rounded-md border border-slate-200 px-3 py-2"><span className="mr-2 font-semibold text-blue-700">{"ABCD"[index]}.</span>{option}</li>)}
+          </ol>}
+          {!showAnswer ? <button className={primaryClass + " mt-6"} onClick={() => { setFocus(referenceKey(active)); setRevealed(true); }}>Show Answer</button> :
+            <div className="mt-5 space-y-5 border-t border-slate-200 pt-5">
+              <div className="rounded-lg bg-green-100 p-4 leading-relaxed text-green-950">
+                <p className="whitespace-pre-line break-words font-medium">{active.answer}</p>
+                {active.explanation && <p className="mt-2 break-words text-sm text-green-900">{active.explanation}</p>}
+              </div>
               <div>
-                <h2 className="type-card-title text-foreground">Create a revision cycle</h2>
-                <p className="text-xs text-muted-foreground">
-                  Review and practice passes are spread across the date window.
-                </p>
+                <h3 className="mb-3 font-semibold">How well did you remember?</h3>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">{ratings.map(([rating, timing]) => <button key={rating} disabled={saving || loading} className="rounded-lg border border-blue-500 px-2 py-2.5 text-sm text-blue-700 hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-50" onClick={() => void rate(rating)}><strong className="block">{rating}</strong><span className="text-xs text-slate-600">{timing}</span></button>)}</div>
+                <p className="mt-2 text-xs text-slate-600">Initial intervals adjust with successful recall and an upcoming exam.</p>
               </div>
-            </div>
-            {documentsError ? (
-              <div className="mt-4">
-                <StudyError message={documentsError} />
-              </div>
-            ) : documentsLoading ? (
-              <StudyLoading label="Loading syllabus files…" />
-            ) : (
-              <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <StudyDocumentSelect
-                  documents={documents}
-                  value={activeDocumentId}
-                  onChange={(id) => {
-                    setDocumentId(id);
-                    setScope(emptyScope());
-                  }}
-                />
-                <StudyField label="Revision plan title">
-                  <input
-                    className={studyInputClass}
-                    value={title}
-                    onChange={(event) => setTitle(event.target.value)}
-                    placeholder={defaultTitle || "Revision plan title"}
-                    maxLength={160}
-                  />
-                </StudyField>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <StudyField label="Start date">
-                    <input
-                      type="date"
-                      className={studyInputClass}
-                      value={effectiveStartDate}
-                      onChange={(event) => setStartDate(event.target.value)}
-                    />
-                  </StudyField>
-                  <StudyField label="End date">
-                    <input
-                      type="date"
-                      className={studyInputClass}
-                      value={effectiveEndDate}
-                      onChange={(event) => setEndDate(event.target.value)}
-                    />
-                  </StudyField>
-                </div>
-                <div className="lg:col-span-2">
-                  <UnitScopePicker
-                    document={selectedDocument}
-                    value={scope}
-                    onChange={setScope}
-                  />
-                </div>
-                <div className="lg:col-span-2">
-                  <button type="submit" className={studyButtonClass} disabled={generating}>
-                    {generating ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-4 w-4" />
-                    )}
-                    {generating ? "Building revision passes…" : "Generate and save revision plan"}
-                  </button>
-                </div>
-              </form>
-            )}
-          </section>
+            </div>}
+          <div className="mt-6 flex flex-wrap gap-x-4 gap-y-2 border-t border-slate-100 pt-4">
+            {resources.map((resource) => <button key={resource.id} className="inline-flex min-h-9 items-center gap-1.5 text-sm font-medium text-blue-700 hover:underline disabled:opacity-50" disabled={navigating} onClick={() => void openResource(resource)}><resource.icon className="size-4" />{resource.label}</button>)}
+          </div>
+        </> : <div className="flex min-h-64 flex-col items-start justify-center">
+          <span className="mb-4 rounded-lg bg-blue-50 p-2.5 text-blue-700"><RefreshCw className="size-5" /></span>
+          <h2 className={serifClass + " text-2xl"}>{queue.length ? "You're all caught up for today." : "No revision activities yet."}</h2>
+          <p className="mt-2 max-w-md text-sm leading-6 text-slate-600">
+            {next ? "Next scheduled recall " + reviewDate(next) + "." : "Complete a study session or practice a quiz to receive personalized revision suggestions."}
+          </p>
+          {!queue.length && <button className={primaryClass + " mt-5"} disabled={!selection.valid || loading} onClick={() => { setPractice(true); setFilter("ready"); }}>Start Revision</button>}
+          {queue.length > 0 && <button className={secondaryClass + " mt-5"} onClick={() => setFilter("all")}>View all reviews</button>}
+        </div>}
+      </section>
+    </div>
+    <Sheet open={!!drawer} onOpenChange={(open) => { if (!open) setDrawer(null); }}>
+      <SheetContent side="right" className="w-full max-w-none overflow-y-auto bg-white text-[#28384B] sm:max-w-lg">
+        <header className="px-5 pt-6 pr-12"><SheetTitle className="text-xl">{drawer === "queue" ? "Revision queue" : "Revision history"}</SheetTitle><SheetDescription className="mt-1">{drawer === "queue" ? "Select a review to open its recall question." : "Recall ratings and previously saved revision plans."}</SheetDescription></header>
+        {drawer === "queue" ? <div className="px-4 pb-4">{queuePanel}</div> : drawer === "history" ? <RevisionHistory history={data?.history || []} onChange={refresh} /> : null}
+      </SheetContent>
+    </Sheet>
+  </DashboardShell>;
+}
 
-          <section className="rounded-lg border border-border bg-card p-5">
-            <div className="flex items-center justify-between">
-              <h2 className="type-card-title text-foreground">Saved revision plans</h2>
-              <span className="rounded-full bg-muted px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
-                {rows.length}
-              </span>
-            </div>
-            {rowsError ? (
-              <div className="mt-3">
-                <StudyError message={rowsError} />
-              </div>
-            ) : rowsLoading ? (
-              <StudyLoading label="Loading revision plans…" />
-            ) : rows.length === 0 ? (
-              <div className="mt-3">
-                <StudyEmpty
-                  title="No revision plans yet"
-                  description="Generate one above. Each topic gets review and practice passes you can tick off."
-                />
-              </div>
-            ) : (
-              <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
-                {rows.map((row) => (
-                  <button
-                    key={row.id}
-                    type="button"
-                    onClick={() => selectPlan(row)}
-                    className={`min-w-[205px] rounded-lg border p-3 text-left transition ${
-                      selected?.id === row.id
-                        ? "border-foreground bg-muted"
-                        : "border-border bg-muted/40 hover:border-foreground/25"
-                    }`}
-                  >
-                    <span className="block truncate text-sm font-semibold text-foreground">
-                      {row.title}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-muted-foreground">
-                      {formatStudyDate(row.start_date)} → {formatStudyDate(row.end_date)}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-foreground">
-                      {row.completed_count}/{row.total_count} completed
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
+function QueueList({ queue, active, filter, onFilter, onPick }: { queue: RecallItem[]; active?: RecallItem; filter: "ready" | "all"; onFilter: (value: "ready" | "all") => void; onPick: (item: RecallItem) => void }) {
+  return <>
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 p-4">
+      <h2 className="font-semibold">Revision queue</h2>
+      <select className={fieldClass + " !mt-0 !min-h-8 !w-auto !py-1"} value={filter} aria-label="Filter revision queue" onChange={(event) => onFilter(event.target.value as "ready" | "all")}><option value="ready">Due</option><option value="all">All reviews</option></select>
+    </div>
+    {!queue.length && <p className="p-4 text-sm text-slate-600">No reviews in this view.</p>}
+    <ol className="max-h-[34rem] divide-y divide-slate-100 overflow-y-auto">{queue.map((item) => {
+      const selected = active && referenceKey(active) === referenceKey(item);
+      return <li key={referenceKey(item)}><button aria-pressed={selected} className={"flex w-full items-center gap-2 border-l-4 px-3 py-3 text-left " + (selected ? "border-blue-600 bg-blue-50" : "border-transparent hover:bg-slate-50")} onClick={() => onPick(item)}>
+        <div className="min-w-0 flex-1"><span className="block break-words text-sm font-semibold">{topicLabel(item)}</span><span className="mt-1 block break-words text-xs text-slate-600">{item.reason}</span><span className={"mt-2 inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold " + labels[item.status]}>{item.status}</span></div><ChevronRight className="size-4 shrink-0 text-slate-500" />
+      </button></li>;
+    })}</ol>
+  </>;
+}
 
-          {selected ? (
-            <section className="rounded-lg border border-border bg-card p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="type-card-title text-foreground">{selected.title}</h2>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {formatStudyDate(selected.start_date)} →{" "}
-                    {formatStudyDate(selected.end_date)} · {selected.completed_count}/
-                    {selected.total_count} complete
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
-                  onClick={() => void handleDelete()}
-                >
-                  <Trash2 className="h-4 w-4" /> Delete
-                </button>
-              </div>
-
-              <div className="mt-4 space-y-4">
-                {grouped.map(([date, items]) => (
-                  <div key={date}>
-                    <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.1em] text-muted-foreground">
-                      <RefreshCw className="h-3.5 w-3.5 text-foreground" />
-                      {formatStudyDate(date)}
-                    </h3>
-                    <ul className="mt-2 space-y-2">
-                      {items.map((item) => (
-                        <li
-                          key={item.id}
-                          className={`rounded-lg border p-3 ${
-                            item.completed
-                              ? "border-border bg-muted/40"
-                              : "border-border bg-card"
-                          }`}
-                        >
-                          <div className="flex items-start gap-3">
-                            <button
-                              type="button"
-                              onClick={() => void handleToggle(item)}
-                              disabled={busyItem === item.id}
-                              className="mt-0.5 text-foreground disabled:opacity-50"
-                              aria-label={
-                                item.completed
-                                  ? "Mark revision item incomplete"
-                                  : "Mark revision item complete"
-                              }
-                            >
-                              {item.completed ? (
-                                <Check className="h-5 w-5 rounded-full bg-foreground p-0.5 text-background" />
-                              ) : (
-                                <Circle className="h-5 w-5" />
-                              )}
-                            </button>
-                            <div className="min-w-0 flex-1">
-                              <p
-                                className={`text-sm font-semibold ${
-                                  item.completed
-                                    ? "text-muted-foreground line-through"
-                                    : "text-foreground"
-                                }`}
-                              >
-                                {item.topic_title}
-                                {item.subtopic_title ? ` → ${item.subtopic_title}` : ""}
-                              </p>
-                              <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                Unit {item.unit_number} · {item.kind}
-                              </p>
-                              {item.notes ? (
-                                <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
-                                  {item.notes}
-                                </p>
-                              ) : null}
-                            </div>
-                          </div>
-                          <div className="mt-2 flex items-end gap-1.5 border-t border-border pt-2">
-                            <input
-                              className="min-w-0 flex-1 rounded-md border border-input bg-background px-2 py-2 text-xs text-foreground outline-none transition focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20"
-                              placeholder="What did you recall or miss?"
-                              maxLength={500}
-                              value={notesDraft[item.id] ?? ""}
-                              onChange={(event) =>
-                                setNotesDraft((current) => ({
-                                  ...current,
-                                  [item.id]: event.target.value,
-                                }))
-                              }
-                            />
-                            <button
-                              type="button"
-                              className={studySecondaryButtonClass}
-                              onClick={() => void handleNoteSave(item)}
-                              disabled={busyItem === item.id}
-                            >
-                              {busyItem === item.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Save className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </div>
-            </section>
-          ) : null}
-        </div>
-      </DashboardShell>
-    </RequireAuth>
-  );
+function RevisionHistory({ history, onChange }: { history: LearningSnapshot["history"]; onChange: () => void }) {
+  const [plans, setPlans] = useState<RevisionPlan[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState("");
+  useEffect(() => {
+    let active = true;
+    void getRevisionPlans(100).then((rows) => { if (active) setPlans(rows); }).catch((err: Error) => { if (active) setError(err.message); }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+  return <div className="space-y-4 px-5 pb-6">
+    {error && <StudyError message={error} />}
+    <h3 className="font-semibold">Recent recall ratings</h3>
+    {!history.length && <p className="text-sm text-slate-600">No recall ratings in the current selection.</p>}
+    <ul className="divide-y divide-slate-200">{history.map((item, index) => <li className="py-2 text-sm" key={referenceKey(item) + item.at + index}><strong>{topicLabel(item)} · {item.rating}</strong><p className="text-xs text-slate-600">{reviewDate(item.at)} · Next {reviewDate(item.next_due)}</p></li>)}</ul>
+    <h3 className="font-semibold">Previously saved revision plans</h3>
+    {loading && <p className="text-sm text-slate-600">Loading saved plans...</p>}
+    {!loading && !plans.length && <p className="text-sm text-slate-600">No previously saved revision plans.</p>}
+    {plans.map((plan) => <details key={plan.id} className={cardClass + " p-3"}>
+      <summary className="cursor-pointer text-sm font-semibold">{plan.title} · {plan.completed_count}/{plan.total_count}</summary>
+      <ul className="mt-2 divide-y divide-slate-100">{plan.items.map((item) => <li key={item.id} className="py-2 text-sm">
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          setSaving(item.id);
+          setError("");
+          void updateRevisionItem(plan.id, item.id, { notes: String(form.get("notes")).trim() || null, completed: form.get("completed") === "on" })
+            .then((updated) => { setPlans((rows) => rows.map((row) => row.id === updated.id ? updated : row)); onChange(); })
+            .catch((err: Error) => setError(err.message)).finally(() => setSaving(""));
+        }}>
+          <label className="flex items-center gap-2 font-medium"><input name="completed" type="checkbox" defaultChecked={item.completed} /> {item.subtopic_title || item.topic_title}</label>
+          <p className="mt-1 text-xs text-slate-600">{item.revision_date} · Unit {item.unit_number}</p>
+          <div className="mt-1 flex items-end gap-2"><label className="min-w-0 flex-1 text-xs">Notes<input className={fieldClass} name="notes" defaultValue={item.notes || ""} maxLength={500} /></label><button className={secondaryClass} disabled={!!saving}>Save</button></div>
+        </form>
+      </li>)}</ul>
+    </details>)}
+  </div>;
 }

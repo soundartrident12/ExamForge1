@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   generateMindMap,
+  generateNote,
+  generateFlashcards,
+  generateQuiz,
+  generateRevisionPlan,
+  generateSchedule,
+  generateTimeAllocation,
   generateStudyPlan,
   getStudyDashboard,
   getStudyPlans,
@@ -101,6 +107,29 @@ describe("STUDY API client", () => {
       "http://localhost:8000/api/study/mind-maps/generate",
       expect.objectContaining({ method: "POST" }),
     );
+  });
+
+  it("passes the same cross-unit topic and subtopic scope to every module", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ id: "generated" }));
+    const exactScope = {
+      selected_units: [1, 3],
+      selected_topics: { "1": ["Processes"], "3": ["RTOS"] },
+      selected_subtopics: { "3::RTOS": ["Deadlines", "Scheduling"] },
+    };
+    const common = { document_id: "doc-1", title: "Exact selection", scope: exactScope };
+    await generateStudyPlan({ ...common, start_date: "2026-01-01", end_date: "2026-01-03", daily_hours: 2 });
+    await generateTimeAllocation({ ...common, start_date: "2026-01-01", days: 3, total_hours: 6 });
+    await generateSchedule({ ...common, start_date: "2026-01-01", days: 3, daily_start: "09:00", daily_end: "11:00", break_minutes: 10 });
+    await generateRevisionPlan({ ...common, start_date: "2026-01-01", end_date: "2026-01-03" });
+    await generateMindMap(common);
+    await generateNote(common);
+    await generateFlashcards({ ...common, card_count: 10 });
+    await generateQuiz({ ...common, question_count: 10 });
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(JSON.parse(String(init?.body))).toMatchObject(common);
+    }
+    expect(JSON.parse(String(fetchMock.mock.calls[5][1]?.body))).not.toHaveProperty("unit_number");
   });
 
   it("submits quiz answers to the attempts endpoint", async () => {

@@ -268,7 +268,8 @@ For essay regeneration, send the variant:
 | `AI_STRUCTURED_OUTPUT_METHOD` | `json_mode` | `json_mode`, `json_schema`, `function_calling`, `parser` |
 | `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated |
 | `MAX_UPLOAD_MB` | `25` | Upload limit |
-| `STORAGE_DIR` | `./storage` | Uploads and generated PDFs |
+| `STORAGE_DIR` | `./storage` | Uploads and generated PDFs/DOCX (resolved relative to `backend/`; also accepts `STORAGE_ROOT`) |
+| `DATABASE_SCHEMA` | *(empty)* | Optional PostgreSQL schema (`search_path`) for isolating test runs |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | Frontend → backend URL |
 
 ---
@@ -277,17 +278,17 @@ For essay regeneration, send the variant:
 
 Backend tests run in deterministic `AI_MODE=mock` and exercise schema validation, difficulty/Bloom/CO tagging, the Q1–Q25 pattern, PDF rendering, Word export, upload, generation, preview, inline editing, regeneration, and all downloads.
 
-Create a test database or reuse the dev database:
+By default, `pytest` isolates database writes into the `pytest_test` PostgreSQL schema (and stores test files under `backend/test_artifacts/storage`) so development records in `public` and `backend/storage/` are never polluted. You can also point `TEST_DATABASE_URL` at a separate disposable database:
 
 ```bash
 cd backend
 pip install -r requirements-dev.txt
 
-# Optional: point at a disposable test database
+# Optional: point at a separate disposable test database
 # PowerShell
-$env:TEST_DATABASE_URL="postgresql+asyncpg://qp_user:qp_pass@localhost:5432/question_paper_db"
+$env:TEST_DATABASE_URL="postgresql+asyncpg://qp_user:qp_pass@localhost:5432/question_paper_test_db"
 # macOS / Linux
-export TEST_DATABASE_URL="postgresql+asyncpg://qp_user:qp_pass@localhost:5432/question_paper_db"
+export TEST_DATABASE_URL="postgresql+asyncpg://qp_user:qp_pass@localhost:5432/question_paper_test_db"
 
 pytest -q
 ```

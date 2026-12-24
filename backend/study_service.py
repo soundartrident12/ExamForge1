@@ -7,10 +7,12 @@ teacher ownership check.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import logging
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable, Sequence
@@ -28,6 +30,7 @@ from models import (
     Document,
     DocumentUnit,
     FlashcardDeck,
+    LearningEvent,
     MindMap,
     PracticeQuiz,
     QuizAttempt,
@@ -37,6 +40,7 @@ from models import (
     StudyPlanTask,
     StudySchedule,
     StudyTimeAllocation,
+    Teacher,
 )
 from study_schemas import (
     Flashcard,
@@ -146,7 +150,11 @@ class TaskSpec:
 
 
 async def load_study_document(
-    session: AsyncSession, document_id: uuid.UUID, teacher_id: uuid.UUID
+    session: AsyncSession,
+    document_id: uuid.UUID,
+    teacher_id: uuid.UUID,
+    *,
+    require_ready: bool = True,
 ) -> Document:
     document = (
         await session.execute(
@@ -157,6 +165,21 @@ async def load_study_document(
     ).scalar_one_or_none()
     if document is None:
         raise HTTPException(status_code=404, detail="Syllabus not found")
+    if require_ready:
+        import document_status
+
+        status_value, error = document_status.effective_status(document)
+        if status_value == document_status.STATUS_PROCESSING:
+            raise HTTPException(
+                status_code=409,
+                detail="Confirm this syllabus in the Syllabus Library before using it in Study.",
+            )
+        if status_value != document_status.STATUS_READY:
+            raise HTTPException(
+                status_code=422,
+                detail=error
+                or "This syllabus has no usable extracted structure. Re-extract it before using it in Study.",
+            )
     return document
 
 
@@ -474,6 +497,8 @@ def _plan_task_out(task: StudyPlanTask) -> StudyPlanTaskOut:
         explanation=task.explanation,
         notes=task.notes,
         position=task.position,
+        start_minute=task.start_minute,
+        started_at=task.started_at,
     )
 
 
@@ -540,6 +565,20 @@ async def _load_owned(
 # Plans
 # ---------------------------------------------------------------------------
 
+def focus_slots(start: int, daily_minutes: int, break_minutes: int) -> list[tuple[int, int]]:
+    """Return non-overlapping focus windows inside the availability window."""
+    slots = []
+    end = start + daily_minutes
+    while start < end:
+        length = min(45, end - start)
+        slots.append((start, length))
+        start += length + break_minutes
+    return slots
+
+
+async def lock_learning_owner(session: AsyncSession, teacher_id: uuid.UUID) -> None:
+    await session.execute(select(Teacher.id).where(Teacher.id == teacher_id).with_for_update())
+
 
 async def create_study_plan(
     session: AsyncSession,
@@ -547,14 +586,51 @@ async def create_study_plan(
     payload: StudyPlanGenerateRequest,
 ) -> StudyPlanOut:
     document = await load_study_document(session, payload.document_id, teacher_id)
-    leaves = resolve_scope(document, payload.scope)
+    leaves = _exact_note_leaves(document, payload.scope) if payload.preferred_start else resolve_scope(document, payload.scope)
     days = (payload.end_date - payload.start_date).days + 1
     daily_minutes = max(5, int(round(payload.daily_hours * 60)))
     available_minutes = days * daily_minutes
-    specs, summary = _build_task_specs(leaves, available_minutes)
-    assigned = _assign_tasks_to_days(
-        specs, payload.start_date, days, daily_minutes
-    )
+    timings: list[int | None] = []
+    if payload.preferred_start:
+        try:
+            exam = date.fromisoformat(document.exam_date or "")
+        except ValueError:
+            exam = None
+        if exam is not None and payload.end_date > exam:
+            raise HTTPException(422, "The plan must end on or before the syllabus exam date.")
+        hour, minute = map(int, payload.preferred_start.split(":"))
+        start_minute = hour * 60 + minute
+        if start_minute + daily_minutes > 1440:
+            raise HTTPException(422, "Daily availability extends past midnight. Start earlier or reduce the hours.")
+        slots = focus_slots(start_minute, daily_minutes, payload.break_minutes)
+        per_day = sum(length for _, length in slots)
+        if per_day * days * 0.75 < len(leaves) * 5:
+            raise HTTPException(422, "There is insufficient focus time for the selection. Allow at least five study minutes per topic plus practice, revision and breaks.")
+        specs, summary = _build_task_specs(leaves, per_day * days)
+        assigned = _assign_tasks_to_days(specs, payload.start_date, days, per_day)
+        timed = []
+        active_date = None
+        for spec, scheduled_date, minutes in assigned:
+            if scheduled_date != active_date:
+                active_date = scheduled_date
+                slot_index = 0
+                consumed = 0
+            while minutes:
+                slot_start, slot_length = slots[slot_index]
+                take = min(minutes, slot_length - consumed)
+                timed.append((spec, scheduled_date, take))
+                timings.append(slot_start + consumed)
+                consumed += take
+                minutes -= take
+                if consumed == slot_length:
+                    slot_index += 1
+                    consumed = 0
+        assigned = timed
+        summary.update(preferred_start=payload.preferred_start, break_minutes=payload.break_minutes, daily_minutes=daily_minutes)
+    else:
+        specs, summary = _build_task_specs(leaves, available_minutes)
+        assigned = _assign_tasks_to_days(specs, payload.start_date, days, daily_minutes)
+        timings = [None] * len(assigned)
     if not assigned:
         raise HTTPException(
             status_code=422,
@@ -574,7 +650,7 @@ async def create_study_plan(
     )
     position = 0
     plan_tasks: list[StudyPlanTask] = []
-    for spec, scheduled_date, minutes in assigned:
+    for (spec, scheduled_date, minutes), start_minute in zip(assigned, timings, strict=True):
         position += 1
         plan_tasks.append(
             StudyPlanTask(
@@ -584,6 +660,7 @@ async def create_study_plan(
                 subtopic_title=spec.leaf.subtopic_title,
                 scheduled_date=scheduled_date,
                 target_minutes=minutes,
+                start_minute=start_minute,
                 priority=spec.priority,
                 kind=spec.kind,
                 status="pending",
@@ -642,21 +719,59 @@ async def update_study_task(
     teacher_id: uuid.UUID,
     payload: StudyPlanTaskUpdate,
 ) -> StudyPlanOut:
+    await lock_learning_owner(session, teacher_id)
     plan = await _load_plan(session, plan_id, teacher_id)
     task = next((item for item in plan.tasks if item.id == task_id), None)
     if task is None:
         raise HTTPException(status_code=404, detail="Study task not found")
-    if payload.status is not None:
-        task.status = payload.status
-    if payload.scheduled_date is not None:
-        if not plan.start_date <= payload.scheduled_date <= plan.end_date:
+    changes_time = any(value is not None for value in (payload.scheduled_date, payload.start_minute, payload.target_minutes))
+    if changes_time:
+        if task.started_at:
+            raise HTTPException(409, "Finish or stop the session before changing its time.")
+        new_date = payload.scheduled_date or task.scheduled_date
+        if not plan.start_date <= new_date <= plan.end_date:
             raise HTTPException(
                 status_code=422,
                 detail="The new task date must fall inside the plan window.",
             )
-        task.scheduled_date = payload.scheduled_date
-    if payload.target_minutes is not None:
-        task.target_minutes = payload.target_minutes
+        new_start = payload.start_minute if payload.start_minute is not None else task.start_minute
+        new_minutes = payload.target_minutes or task.target_minutes
+        if new_start is not None:
+            preferred = (plan.summary or {}).get("preferred_start")
+            lower = sum(int(part) * factor for part, factor in zip(preferred.split(":"), (60, 1))) if preferred else 0
+            upper = lower + (plan.summary or {}).get("daily_minutes", round(plan.daily_hours * 60)) if preferred else 1440
+            end = new_start + new_minutes
+            others = [item for item in plan.tasks if item.id != task.id and item.scheduled_date == new_date and item.status != "skipped"]
+            overlaps = any(item.start_minute is not None and new_start < item.start_minute + item.target_minutes and item.start_minute < end for item in others)
+            if new_start < lower or end > upper or overlaps or (preferred and new_minutes + sum(item.target_minutes for item in others) > upper - lower):
+                raise HTTPException(422, "This time is outside your availability or overlaps another session.")
+        task.scheduled_date = new_date
+        task.start_minute = new_start
+        task.target_minutes = new_minutes
+    now = datetime.now(timezone.utc)
+    if payload.start_session:
+        if task.status != "pending" or payload.status is not None or changes_time:
+            raise HTTPException(422, "Start a pending session before changing its status or time.")
+        other = await session.scalar(
+            select(StudyPlanTask.id).join(StudyPlan)
+            .where(StudyPlan.teacher_id == teacher_id, StudyPlanTask.id != task.id, StudyPlanTask.started_at.is_not(None))
+            .limit(1)
+        )
+        if other:
+            raise HTTPException(409, "Complete or stop your running session first.")
+        task.started_at = task.started_at or now
+    if payload.status == "completed" and task.status != "completed":
+        event_id = uuid.uuid5(uuid.NAMESPACE_URL, f"examforge:study-task:{task.id}")
+        if await session.get(LearningEvent, event_id) is None:
+            seconds = max(0, min(task.target_minutes * 60, int((now - task.started_at).total_seconds()))) if task.started_at else 0
+            session.add(LearningEvent(
+                id=event_id, teacher_id=teacher_id, document_id=plan.document_id, kind="study",
+                unit_number=task.unit_number, topic_title=task.topic_title, subtopic_title=task.subtopic_title,
+                occurred_at=now, details={"seconds": seconds, "started_at": task.started_at.isoformat() if task.started_at else None},
+            ))
+    if payload.status is not None:
+        task.status = payload.status
+        task.started_at = None
     if "notes" in payload.model_fields_set:
         task.notes = payload.notes
     await session.commit()
@@ -1040,8 +1155,12 @@ async def delete_mind_map(
     mind_map = await _load_owned(
         session, MindMap, map_id, teacher_id, "Mind map not found"
     )
-    await session.delete(mind_map)
-    await session.commit()
+    try:
+        await session.delete(mind_map)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
 
 
@@ -1300,6 +1419,8 @@ async def create_schedule(
     document = await load_study_document(session, payload.document_id, teacher_id)
     if payload.plan_id is not None:
         plan = await _load_plan(session, payload.plan_id, teacher_id)
+        if plan.document_id != payload.document_id:
+            raise HTTPException(status_code=422, detail="Choose a plan from the selected syllabus.")
         specs = [
             TaskSpec(
                 leaf=StudyLeaf(
@@ -1346,7 +1467,9 @@ async def create_schedule(
         while remaining and current < day_end:
             spec = remaining[0]
             chunk = min(45, spec.minutes, int((day_end - current).total_seconds() // 60))
-            if chunk < 5:
+            # A plan may contain short remainder tasks (including 1-4 minutes).
+            # Schedule those too, otherwise they block every following session.
+            if chunk <= 0:
                 break
             session_end = current + timedelta(minutes=chunk)
             sessions.append(
@@ -1382,6 +1505,11 @@ async def create_schedule(
         raise HTTPException(
             status_code=422,
             detail="The selected timetable does not fit any study sessions.",
+        )
+    if payload.plan_id is not None and remaining:
+        raise HTTPException(
+            status_code=422,
+            detail="The timetable cannot fit all plan tasks. Add more days, extend the daily study window, or shorten breaks.",
         )
     row = StudySchedule(
         teacher_id=teacher_id,
@@ -1749,12 +1877,198 @@ def _deterministic_note_sections(
     ]
 
 
+def _exact_note_leaves(document: Document, scope: StudyScope) -> list[StudyLeaf]:
+    """Validate the exact selection and preserve extracted syllabus order."""
+    units = _ordered_units(document)
+    available = {unit.unit_number: unit for unit in units}
+    selected = set(scope.selected_units)
+    if not selected or not selected <= available.keys():
+        raise HTTPException(422, "Select valid syllabus units before generating notes.")
+    if not set(scope.selected_topics) <= {str(number) for number in selected}:
+        raise HTTPException(422, "The selected topics belong to another unit.")
+
+    leaves = []
+    valid_subkeys = set()
+    for unit in units:
+        if unit.unit_number not in selected:
+            continue
+        rows = _topic_rows(unit)
+        wanted = set(scope.selected_topics.get(str(unit.unit_number), [row["title"] for row in rows]))
+        if not wanted or not wanted <= {row["title"] for row in rows}:
+            raise HTTPException(422, "The selected topics no longer exist in this syllabus.")
+        for row in rows:
+            if row["title"] not in wanted:
+                continue
+            key = _subtopic_key(unit.unit_number, row["title"])
+            valid_subkeys.add(key)
+            subtopics = tuple(row["subtopics"])
+            requested = scope.selected_subtopics.get(key)
+            if requested is not None and (not requested or not set(requested) <= set(subtopics)):
+                raise HTTPException(422, "The selected subtopics no longer exist in this topic.")
+            selections = [subtopic for subtopic in subtopics if subtopic in requested] if requested is not None else [None]
+            for subtopic in selections:
+                leaves.append(StudyLeaf(
+                    unit_number=unit.unit_number, unit_title=unit.title or f"Unit {unit.unit_number}",
+                    topic_title=row["title"], subtopic_title=subtopic, unit_content=unit.content,
+                    topic_subtopics=(subtopic,) if subtopic is not None else subtopics,
+                ))
+    if set(scope.selected_subtopics) - valid_subkeys:
+        raise HTTPException(422, "The selected subtopics belong to another topic.")
+    if not leaves:
+        raise HTTPException(422, "Select at least one topic or subtopic.")
+    return list({leaf.key: leaf for leaf in leaves}.values())
+
+
+def _scoped_note_excerpt(leaf: StudyLeaf, unit: DocumentUnit, limit: int = 5000) -> str:
+    """Extract bounded text belonging to the selected heading only."""
+    target = leaf.subtopic_title or leaf.topic_title
+    if leaf.subtopic_title:
+        parent = StudyLeaf(
+            leaf.unit_number, leaf.unit_title, leaf.topic_title, None,
+            leaf.unit_content, (),
+        )
+        content = _scoped_note_excerpt(parent, unit, limit=20000)
+    else:
+        content = _clean_source_text(unit.content)
+    headings = set()
+    for row in _topic_rows(unit):
+        if row["title"] != leaf.topic_title:
+            headings.add(row["title"])
+        elif leaf.subtopic_title:
+            headings.update(row["subtopics"])
+    headings.discard(target)
+    # Avoid returning the remainder of an unrelated unit when a heading is missing.
+    pattern = re.compile(r"(?<!\w)" + re.escape(target) + r"(?!\w)", re.I)
+    boundaries = sorted(
+        (match.start() for heading in headings if heading
+         for match in re.finditer(r"(?<!\w)" + re.escape(heading) + r"(?!\w)", content, re.I))
+    )
+    candidates = []
+    for match in pattern.finditer(content):
+        end = next((point for point in boundaries if point >= match.end()), len(content))
+        candidates.append(content[match.start():min(end, match.start() + limit)].strip())
+    exact = max(candidates, key=len, default="")
+    if exact:
+        return exact
+    # Extracted labels sometimes paraphrase a heading. For subtopics, search
+    # only within the selected parent topic and require distinctive keywords.
+    words = {
+        word.casefold() for word in re.findall(r"\b[a-zA-Z0-9-]{4,}\b", target)
+        if word.casefold() not in {"with", "from", "that", "this", "types", "overview", "introduction"}
+    }
+    if not words:
+        return ""
+    minimum = min(2, len(words))
+    relevant = [
+        sentence for sentence in _sentences(content)
+        if len(words & {word.casefold() for word in re.findall(r"\b[a-zA-Z0-9-]{4,}\b", sentence)}) >= minimum
+        and not any(re.search(r"(?<!\w)" + re.escape(heading) + r"(?!\w)", sentence, re.I) for heading in headings if heading)
+    ]
+    return " ".join(relevant[:8])[:limit]
+
+
+async def _generate_scoped_leaf_note(leaf: StudyLeaf, unit: DocumentUnit) -> tuple[list[NoteSection], str, bool]:
+    target = leaf.subtopic_title or leaf.topic_title
+    label = f"Unit {leaf.unit_number} / {leaf.topic_title}"
+    if leaf.subtopic_title:
+        label += f" / {leaf.subtopic_title}"
+    excerpt = _scoped_note_excerpt(leaf, unit)
+    source_points = _sentences(excerpt)[:12]
+    if excerpt and not source_points:
+        source_points = [excerpt[:1000]]
+    # A missing source never authorizes filling the gap with other topics.
+    if not excerpt:
+        return [NoteSection(heading=label[:200], points=[
+            f"Selected material: {target}.",
+            "No matching explanatory text was found in the extracted source. Review this topic in the original syllabus.",
+        ], origin="generated")], "", False
+    draft = await study_ai.generate_structured(
+        schema=StudyNoteAIDraft,
+        system=(
+            "Write detailed, source-grounded study notes for only the named selected material. "
+            "Do not explain other topics or subtopics, invent facts, or infer missing definitions. "
+            "Separate directly supported source facts from explanations. Return JSON."
+        ),
+        human=(
+            f"Selected topic: {leaf.topic_title}\n"
+            f"Selected subtopic: {leaf.subtopic_title or 'Entire selected topic'}\n"
+            f"Allowed subtopics: {', '.join(leaf.topic_subtopics) or 'none listed'}\n"
+            "Explain the selected material in detail, including relevant definitions, concepts, "
+            "examples from the excerpt, key learning points and a concluding summary. "
+            "Do not include information outside the supplied excerpt.\n"
+            f"<source>\n{excerpt}\n</source>"
+        ),
+        purpose=f"Scoped study notes for Unit {leaf.unit_number}",
+    )
+    sections = [NoteSection(
+        heading=(label + " — source")[:200], points=source_points, origin="source",
+    )]
+    if draft:
+        allowed = {leaf.topic_title.casefold(), target.casefold(), *(title.casefold() for title in leaf.topic_subtopics)}
+        excluded = {
+            title.casefold()
+            for row in _topic_rows(unit) for title in [row["title"], *row["subtopics"]]
+            if len(title) >= 5 and title.casefold() not in allowed
+        }
+        points = [
+            point for point in [draft.overview, *draft.key_points, *draft.definitions, *draft.explanations, draft.summary]
+            if not any(re.search(r"(?<!\w)" + re.escape(title) + r"(?!\w)", point.casefold()) for title in excluded)
+        ]
+        if points:
+            sections.append(NoteSection(heading=(label + " — explanation")[:200], points=points[:50], origin="generated"))
+            return sections, excerpt, True
+    sections.append(NoteSection(
+        heading=(label + " — study guidance")[:200],
+        points=[f"Review the source for {target}, summarize its key ideas, and recall them without looking at the source."],
+        origin="generated",
+    ))
+    return sections, excerpt, False
+
+
+async def _create_scoped_note(
+    session: AsyncSession, teacher_id: uuid.UUID, document: Document, payload: NoteGenerateRequest,
+) -> StudyNoteOut:
+    assert payload.scope is not None
+    leaves = _exact_note_leaves(document, payload.scope)
+    units = {unit.unit_number: unit for unit in _ordered_units(document)}
+    sections: list[NoteSection] = []
+    excerpts = []
+    ai_used = False
+    # Bound concurrency and assemble results in the original syllabus order.
+    for offset in range(0, len(leaves), 3):
+        batch = leaves[offset:offset + 3]
+        results = await asyncio.gather(*(_generate_scoped_leaf_note(leaf, units[leaf.unit_number]) for leaf in batch))
+        for leaf_sections, excerpt, assisted in results:
+            sections.extend(leaf_sections)
+            if excerpt:
+                excerpts.append(excerpt)
+            ai_used = ai_used or assisted
+    unit_numbers = list(dict.fromkeys(leaf.unit_number for leaf in leaves))
+    first = leaves[0]
+    topic_title = (first.subtopic_title or first.topic_title) if len(leaves) == 1 else f"{len(leaves)} selected topics or subtopics"
+    unit_title = first.unit_title if len(unit_numbers) == 1 else "Units " + ", ".join(map(str, unit_numbers))
+    note = StudyNote(
+        teacher_id=teacher_id, document_id=document.id,
+        title=(payload.title or f"{topic_title} — study notes").strip()[:200],
+        unit_number=first.unit_number, unit_title=unit_title[:255], topic_title=topic_title[:255],
+        sections=[section.model_dump(mode="json") for section in sections],
+        source_excerpt="\n\n".join(excerpts)[:20000],
+        generation_source="ai-assisted" if ai_used else "study-engine",
+    )
+    session.add(note)
+    await session.commit()
+    await session.refresh(note)
+    return _note_out(note)
+
+
 async def create_note(
     session: AsyncSession,
     teacher_id: uuid.UUID,
     payload: NoteGenerateRequest,
 ) -> StudyNoteOut:
     document = await load_study_document(session, payload.document_id, teacher_id)
+    if payload.scope is not None:
+        return await _create_scoped_note(session, teacher_id, document, payload)
     unit = next(
         (item for item in _ordered_units(document) if item.unit_number == payload.unit_number),
         None,
@@ -1905,8 +2219,12 @@ async def delete_note(
     note = await _load_owned(
         session, StudyNote, note_id, teacher_id, "Study note not found"
     )
-    await session.delete(note)
-    await session.commit()
+    try:
+        await session.delete(note)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2218,6 +2536,7 @@ async def review_flashcard(
     teacher_id: uuid.UUID,
     payload: FlashcardReviewRequest,
 ) -> FlashcardDeckOut:
+    await lock_learning_owner(session, teacher_id)
     deck = await _load_owned(
         session, FlashcardDeck, deck_id, teacher_id, "Flashcard deck not found"
     )
@@ -2225,15 +2544,45 @@ async def review_flashcard(
     target = next((card for card in cards if card.id == card_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Flashcard not found")
+    event_id = uuid.uuid5(uuid.NAMESPACE_URL, f"examforge:flashcard:{deck_id}:{card_id}:{payload.request_id}") if payload.request_id else uuid.uuid4()
+    if await session.get(LearningEvent, event_id) is not None:
+        return _flashcard_out(deck)
     
     # Apply SM-2 algorithm based on rating (handles legacy 'known' field)
     rating = payload.get_rating()
-    updated_card = _sm2_update(target, rating)
+    _sm2_update(target, rating)
+    document = await load_study_document(
+        session, deck.document_id, teacher_id, require_ready=False
+    )
+    reference = flashcard_reference(document, target)
+    number, topic, subtopic = reference or (0, "", None)
+    session.add(LearningEvent(
+        id=event_id, teacher_id=teacher_id, document_id=deck.document_id, kind="flashcard",
+        unit_number=number, topic_title=topic, subtopic_title=subtopic,
+        details={"rating": rating, "card": f"{deck.id}:{card_id}"},
+    ))
     
     deck.cards = [card.model_dump(mode="json") for card in cards]
     await session.commit()
     await session.refresh(deck)
     return _flashcard_out(deck)
+
+
+def flashcard_reference(document: Document, card: Flashcard) -> tuple[int, str, str | None] | None:
+    text = f"{card.source} {card.front}".casefold()
+    unit_match = re.search(r"\bunit\s+(\d+)\b", card.source, re.I)
+    matches = [
+        (unit.unit_number, row)
+        for unit in _ordered_units(document)
+        if not unit_match or unit.unit_number == int(unit_match[1])
+        for row in _topic_rows(unit)
+        if re.search(r"(?<!\w)" + re.escape(row["title"].casefold()) + r"(?!\w)", text)
+    ]
+    if len(matches) != 1:
+        return None
+    number, row = matches[0]
+    subs = [title for title in row["subtopics"] if re.search(r"(?<!\w)" + re.escape(title.casefold()) + r"(?!\w)", text)]
+    return number, row["title"], subs[0] if len(subs) == 1 else None
 
 
 async def delete_flashcards(
@@ -2242,8 +2591,12 @@ async def delete_flashcards(
     deck = await _load_owned(
         session, FlashcardDeck, deck_id, teacher_id, "Flashcard deck not found"
     )
-    await session.delete(deck)
-    await session.commit()
+    try:
+        await session.delete(deck)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2251,12 +2604,86 @@ async def delete_flashcards(
 # ---------------------------------------------------------------------------
 
 
+def _coerce_saved_question(item: Any) -> QuizQuestion | None:
+    """Normalise a stored question, including legacy rows saved by older builds.
+
+    Historical quizzes may contain two-option True/False questions, free-text
+    answers or unusable entries. Unusable entries are skipped instead of
+    failing the whole quiz list; nothing is written back to the database.
+    """
+    if not isinstance(item, dict):
+        return None
+    text = str(item.get("text") or "").strip()
+    if not text:
+        return None
+    raw_options = item.get("options")
+    options = (
+        [str(value).strip() for value in raw_options if str(value).strip()]
+        if isinstance(raw_options, list)
+        else []
+    )
+    if not options:
+        return None
+    answer = str(item.get("correct_option") or item.get("answer") or "").strip()
+    correct_option = answer.upper() if answer.upper() in set("ABCD") and len(answer) == 1 else ""
+    if not correct_option:
+        for index, option in enumerate(options[:4]):
+            if answer and option.casefold() == answer.casefold():
+                correct_option = "ABCD"[index]
+                break
+    if len(options) == 2 and {value.casefold() for value in options} == {"true", "false"}:
+        options = ["True", "False", "Cannot be determined", "Not in syllabus"]
+    while len(options) < 4:
+        options.append(f"None of the above (option {len(options)})")
+    options = options[:4]
+    if not correct_option:
+        correct_option = "A"
+    declared_type = str(item.get("question_type") or "").strip()
+    if declared_type not in {
+        "Multiple Choice Questions",
+        "True or False",
+        "Fill in the Blanks",
+    }:
+        legacy_type = str(item.get("type") or "").strip().casefold()
+        if legacy_type in {"true_false", "true or false", "tf"}:
+            declared_type = "True or False"
+        elif "fill" in legacy_type:
+            declared_type = "Fill in the Blanks"
+        else:
+            declared_type = "Multiple Choice Questions"
+    try:
+        unit_number = int(item.get("unit_number") or 1)
+    except (TypeError, ValueError):
+        unit_number = 1
+    topic_title = item.get("topic_title")
+    return QuizQuestion(
+        id=str(item.get("id") or uuid.uuid4()),
+        text=text[:1000],
+        options=[option[:300] for option in options],
+        correct_option=correct_option,  # type: ignore[arg-type]
+        explanation=str(item.get("explanation") or "Check the source syllabus.")[:1000],
+        unit_number=unit_number,
+        topic_title=str(topic_title)[:255] if topic_title else None,
+        subtopic_title=str(item["subtopic_title"])[:255] if item.get("subtopic_title") else None,
+        question_type=declared_type,  # type: ignore[arg-type]
+    )
+
+
+def _saved_questions(items: Any) -> list[QuizQuestion]:
+    questions: list[QuizQuestion] = []
+    for item in items or []:
+        question = _coerce_saved_question(item)
+        if question is not None:
+            questions.append(question)
+    return questions
+
+
 def _quiz_out(row: PracticeQuiz) -> PracticeQuizOut:
     return PracticeQuizOut(
         id=row.id,
         document_id=row.document_id,
         title=row.title,
-        questions=[QuizQuestion.model_validate(item) for item in row.questions or []],
+        questions=_saved_questions(row.questions),
         generation_source=row.generation_source,
         quiz_mode=row.quiz_mode,
         timer_seconds=row.timer_seconds,
@@ -2285,19 +2712,114 @@ def _build_quiz_options(
     return options, "ABCD"[correct_index]
 
 
+def _balanced_question_types(count: int) -> list[str]:
+    """Interleave MCQ, True/False and Fill-in-the-blank for a Mixed quiz."""
+    base, remainder = divmod(count, 3)
+    remaining = {
+        "Multiple Choice Questions": base + (1 if remainder >= 1 else 0),
+        "True or False": base + (1 if remainder >= 2 else 0),
+        "Fill in the Blanks": base,
+    }
+    order = ["Multiple Choice Questions", "True or False", "Fill in the Blanks"]
+    sequence: list[str] = []
+    while len(sequence) < count:
+        for question_type in order:
+            if remaining[question_type] > 0:
+                sequence.append(question_type)
+                remaining[question_type] -= 1
+                if len(sequence) == count:
+                    break
+    return sequence
+
+
+def _question_types_for(requested: str, count: int) -> list[str]:
+    if requested == "Mixed":
+        return _balanced_question_types(count)
+    if requested == "True or False":
+        return ["True or False"] * count
+    if requested == "Fill in the Blanks":
+        return ["Fill in the Blanks"] * count
+    return ["Multiple Choice Questions"] * count
+
+
+def _unique_question_text(base: str, seen: set[str]) -> str:
+    candidate = base
+    variant = 2
+    while candidate.casefold() in seen:
+        candidate = f"{base} (variant {variant})"
+        variant += 1
+    seen.add(candidate.casefold())
+    return candidate
+
+
 def _deterministic_quiz(
-    document: Document, leaves: Sequence[StudyLeaf], count: int
+    document: Document,
+    leaves: Sequence[StudyLeaf],
+    count: int,
+    question_types: Sequence[str] | None = None,
+    existing_texts: set[str] | None = None,
 ) -> list[QuizQuestion]:
     all_topics: list[tuple[int, str]] = []
     all_subtopics: list[str] = []
+    unit_titles: dict[int, str] = {}
+    topic_units: dict[str, set[int]] = {}
     for unit in _ordered_units(document):
+        unit_titles[unit.unit_number] = unit.title or f"Unit {unit.unit_number}"
         for topic in _topic_rows(unit):
             all_topics.append((unit.unit_number, topic["title"]))
+            topic_units.setdefault(topic["title"], set()).add(unit.unit_number)
             all_subtopics.extend(topic["subtopics"])
+
+    seen = set(existing_texts or ())
+    types = list(question_types or [])
     questions: list[QuizQuestion] = []
     for index in range(count):
         leaf = leaves[index % len(leaves)]
-        if leaf.topic_subtopics and len(all_subtopics) >= 4:
+        question_type = (
+            types[index % len(types)] if types else "Multiple Choice Questions"
+        )
+        if question_type == "True or False":
+            false_candidates = [
+                title
+                for number, title in all_topics
+                if number != leaf.unit_number
+                and leaf.unit_number not in topic_units.get(title, set())
+            ]
+            if index % 2 == 1 and false_candidates:
+                wrong_topic = false_candidates[index % len(false_candidates)]
+                text = (
+                    f"True or False: “{wrong_topic}” is a topic in "
+                    f"Unit {leaf.unit_number}."
+                )
+                correct_option = "B"
+                explanation = (
+                    f"“{wrong_topic}” does not belong to Unit {leaf.unit_number} "
+                    f"in the extracted syllabus."
+                )
+            else:
+                text = (
+                    f"True or False: “{leaf.topic_title}” is a topic in "
+                    f"Unit {leaf.unit_number}."
+                )
+                correct_option = "A"
+                explanation = (
+                    f"“{leaf.topic_title}” is listed under Unit {leaf.unit_number} "
+                    f"({leaf.unit_title})."
+                )
+            options = ["True", "False", "Cannot be determined", "Not in syllabus"]
+        elif question_type == "Fill in the Blanks":
+            correct = leaf.topic_title
+            candidates = [title for _, title in all_topics if title != correct]
+            options, correct_option = _build_quiz_options(correct, candidates, index)
+            text = (
+                f"Fill in the blank: “____” is a topic listed under "
+                f"Unit {leaf.unit_number}."
+            )
+            explanation = (
+                f"“{correct}” is a topic extracted from Unit {leaf.unit_number} "
+                f"({leaf.unit_title})."
+            )
+        elif leaf.topic_subtopics and len(all_subtopics) >= 4:
             correct = leaf.topic_subtopics[index % len(leaf.topic_subtopics)]
             candidates = [value for value in all_subtopics if value != correct]
             text = (
@@ -2308,28 +2830,26 @@ def _deterministic_quiz(
                 f"“{correct}” is listed under “{leaf.topic_title}” in the extracted "
                 f"Unit {leaf.unit_number} syllabus."
             )
+            options, correct_option = _build_quiz_options(correct, candidates, index)
         else:
             correct = leaf.topic_title
-            candidates = [
-                title for _, title in all_topics if title != correct
-            ]
-            text = (
-                f"Which of these is a listed topic in Unit {leaf.unit_number}?"
-            )
+            candidates = [title for _, title in all_topics if title != correct]
+            text = f"Which of these is a listed topic in Unit {leaf.unit_number}?"
             explanation = (
                 f"“{correct}” is a topic extracted from Unit {leaf.unit_number} "
                 f"({leaf.unit_title})."
             )
-        options, correct_option = _build_quiz_options(correct, candidates, index)
+            options, correct_option = _build_quiz_options(correct, candidates, index)
         questions.append(
             QuizQuestion(
                 id=str(uuid.uuid4()),
-                text=text,
+                text=_unique_question_text(text, seen)[:1000],
                 options=options,
                 correct_option=correct_option,  # type: ignore[arg-type]
                 explanation=explanation,
                 unit_number=leaf.unit_number,
                 topic_title=leaf.topic_title,
+                question_type=question_type,  # type: ignore[arg-type]
             )
         )
     return questions
@@ -2342,7 +2862,9 @@ async def create_quiz(
 ) -> PracticeQuizOut:
     document = await load_study_document(session, payload.document_id, teacher_id)
     leaves = resolve_scope(document, payload.scope)
-    questions = _deterministic_quiz(document, leaves, payload.question_count)
+    expected_types = _question_types_for(payload.question_type, payload.question_count)
+    target_counts = Counter(expected_types)
+    questions: list[QuizQuestion] = []
     generation_source = "study-engine"
 
     # Build enhanced prompt based on question type, difficulty, quiz mode
@@ -2389,8 +2911,16 @@ async def create_quiz(
         purpose=f"STUDY quiz generation ({payload.question_type}, {payload.difficulty}, {payload.quiz_mode})",
     )
     if draft is not None:
-        ai_questions: list[QuizQuestion] = []
-        for item in draft.questions[: payload.question_count]:
+        seen_texts: set[str] = set()
+        accepted_counts: Counter[str] = Counter()
+        concrete_types = {
+            "Multiple Choice Questions",
+            "True or False",
+            "Fill in the Blanks",
+        }
+        for item in draft.questions:
+            if len(questions) >= payload.question_count:
+                break
             if not isinstance(item, dict):
                 continue
             text = str(item.get("text") or "").strip()
@@ -2401,8 +2931,27 @@ async def create_quiz(
                 or not isinstance(options, list)
                 or len(options) != 4
                 or any(not str(option).strip() for option in options)
+                or len({str(option).strip().casefold() for option in options}) != 4
                 or correct_option not in {"A", "B", "C", "D"}
             ):
+                continue
+            if text.casefold() in seen_texts:
+                continue
+            option_texts = {str(option).strip().casefold() for option in options}
+            declared_type = str(item.get("question_type") or "").strip()
+            if {"true", "false"} <= option_texts:
+                question_type = "True or False"
+                chosen = str(options["ABCD".index(correct_option)])
+                looks_true = chosen.strip().casefold() in {"true", "yes", "correct", "t"}
+                options = ["True", "False", "Cannot be determined", "Not in syllabus"]
+                correct_option = "A" if looks_true else "B"
+            elif declared_type == "Fill in the Blanks":
+                question_type = "Fill in the Blanks"
+            elif declared_type in concrete_types:
+                question_type = declared_type
+            else:
+                question_type = "Multiple Choice Questions"
+            if accepted_counts[question_type] >= target_counts[question_type]:
                 continue
             unit_value = item.get("unit_number")
             try:
@@ -2411,7 +2960,9 @@ async def create_quiz(
                 unit_number = leaves[0].unit_number
             if unit_number not in {leaf.unit_number for leaf in leaves}:
                 unit_number = leaves[0].unit_number
-            ai_questions.append(
+            seen_texts.add(text.casefold())
+            accepted_counts[question_type] += 1
+            questions.append(
                 QuizQuestion(
                     id=str(uuid.uuid4()),
                     text=text[:1000],
@@ -2420,11 +2971,28 @@ async def create_quiz(
                     explanation=str(item.get("explanation") or "Check the source syllabus.")[:1000],
                     unit_number=unit_number,
                     topic_title=str(item.get("topic_title") or "")[:255] or None,
+                    question_type=question_type,  # type: ignore[arg-type]
                 )
             )
-        if ai_questions:
-            questions = ai_questions
+        if questions:
             generation_source = "ai-assisted"
+    if len(questions) < payload.question_count:
+        current_counts = Counter(question.question_type for question in questions)
+        top_up_types: list[str] = []
+        for question_type in expected_types:
+            if current_counts[question_type] < target_counts[question_type]:
+                top_up_types.append(question_type)
+                current_counts[question_type] += 1
+        questions.extend(
+            _deterministic_quiz(
+                document,
+                leaves,
+                payload.question_count - len(questions),
+                top_up_types,
+                existing_texts={question.text.casefold() for question in questions},
+            )
+        )
+    questions = questions[: payload.question_count]
     # Convert timer string to seconds
     timer_map = {
         "No Timer": None,
@@ -2445,7 +3013,11 @@ async def create_quiz(
         timer_seconds=timer_seconds,
     )
     session.add(row)
-    await session.commit()
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
     await session.refresh(row)
     return _quiz_out(row)
 
@@ -2480,8 +3052,12 @@ async def delete_quiz(
     row = await _load_owned(
         session, PracticeQuiz, quiz_id, teacher_id, "Practice quiz not found"
     )
-    await session.delete(row)
-    await session.commit()
+    try:
+        await session.delete(row)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def submit_quiz_attempt(
@@ -2493,7 +3069,7 @@ async def submit_quiz_attempt(
     quiz = await _load_owned(
         session, PracticeQuiz, quiz_id, teacher_id, "Practice quiz not found"
     )
-    questions = [QuizQuestion.model_validate(item) for item in quiz.questions or []]
+    questions = _saved_questions(quiz.questions)
     answers = {key: value for key, value in payload.answers.items()}
     marked_for_review = payload.marked_for_review or []
     time_taken = payload.time_taken_seconds
@@ -2546,7 +3122,7 @@ async def list_quiz_attempts(
     quiz = await _load_owned(
         session, PracticeQuiz, quiz_id, teacher_id, "Practice quiz not found"
     )
-    questions = [QuizQuestion.model_validate(item) for item in quiz.questions or []]
+    questions = _saved_questions(quiz.questions)
     rows = (
         await session.execute(
             select(QuizAttempt)
@@ -2739,6 +3315,41 @@ async def study_dashboard(
     notes = await list_notes(session, teacher_id, limit=3)
     decks = await list_flashcards(session, teacher_id, limit=3)
     quizzes = await list_quizzes(session, teacher_id, limit=3)
+    active_plans = list(
+        (
+            await session.execute(
+                select(StudyPlan)
+                .where(StudyPlan.teacher_id == teacher_id, StudyPlan.status == "active")
+                .options(selectinload(StudyPlan.tasks))
+                .order_by(StudyPlan.updated_at.desc())
+            )
+        ).scalars()
+    )
+    today = date.today()
+    active_plan = next(
+        (
+            plan
+            for plan in active_plans
+            if any(task.scheduled_date == today for task in plan.tasks or [])
+        ),
+        active_plans[0] if active_plans else None,
+    )
+    today_tasks: list[StudyPlanTaskOut] = []
+    if active_plan is not None:
+        today_tasks = [
+            _plan_task_out(task)
+            for task in sorted(
+                (
+                    task
+                    for task in active_plan.tasks or []
+                    if task.scheduled_date == today
+                ),
+                key=lambda task: (
+                    task.start_minute if task.start_minute is not None else 1440,
+                    task.position,
+                ),
+            )
+        ]
     return StudyDashboardOut(
         progress=progress,
         recent_plans=[_plan_summary(plan) for plan in plans],
@@ -2746,4 +3357,6 @@ async def study_dashboard(
         recent_decks=decks,
         recent_quizzes=quizzes,
         upcoming_tasks=progress.today_tasks,
+        active_plan=_plan_summary(active_plan) if active_plan is not None else None,
+        today_tasks=today_tasks,
     )

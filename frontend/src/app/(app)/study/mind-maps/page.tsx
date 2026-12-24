@@ -1,11 +1,13 @@
-﻿"use client";
+"use client";
 
-import { Brain, Loader2, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Brain, Loader2, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { SavedStudySource } from "@/components/study-selection/SavedStudySource";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
 import { DashboardShell } from "@/components/DashboardShell";
+import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { MindMapViewer } from "@/components/mind-map/MindMapViewer";
 import { RequireAuth } from "@/components/RequireAuth";
-import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useToast } from "@/components/ToastProvider";
 import {
   StudyEmpty,
@@ -26,7 +28,7 @@ import type { MindMap, DocumentResponse } from "@/lib/types";
 
 export default function MindMapsPage() {
   const { documents } = useStudyDocumentsContext();
-  const { scope, documentId, setDocument, setScope } = useStudySelection();
+  const { scope, documentId, valid } = useStudySelection();
   const { pushToast } = useToast();
   const [maps, setMaps] = useState<MindMap[]>([]);
   const [mapsLoading, setMapsLoading] = useState(true);
@@ -34,8 +36,12 @@ export default function MindMapsPage() {
   const [selected, setSelected] = useState<MindMap | null>(null);
   const [title, setTitle] = useState("");
   const [generating, setGenerating] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<MindMap | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deletingRef = useRef(false);
 
-  const activeDocumentId = documentId || documents[0]?.document_id || "";
+  const activeDocumentId = documentId || "";
   const selectedDocument =
     documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
   const defaultTitle = selectedDocument
@@ -73,8 +79,8 @@ export default function MindMapsPage() {
   async function handleGenerate(event: React.FormEvent) {
     event.preventDefault();
     if (generating) return;
-    if (!activeDocumentId) {
-      pushToast("Choose a syllabus first.", "error");
+    if (!activeDocumentId || !valid) {
+      pushToast("Select study material first.", "error");
       return;
     }
     setGenerating(true);
@@ -97,16 +103,28 @@ export default function MindMapsPage() {
     }
   }
 
-  async function handleDelete() {
-    if (!selected) return;
-    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
+  async function confirmDelete() {
+    if (!deleteTarget || deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    const target = deleteTarget;
     try {
-      await deleteMindMap(selected.id);
-      setMaps((current) => current.filter((item) => item.id !== selected.id));
-      setSelected(null);
-      pushToast("Mind map deleted.", "success");
-    } catch (deleteError) {
-      pushToast(deleteError instanceof Error ? deleteError.message : "Could not delete the map.", "error");
+      await deleteMindMap(target.id);
+      const deletedIndex = maps.findIndex((item) => item.id === target.id);
+      const nextMaps = maps.filter((item) => item.id !== target.id);
+      setMaps(nextMaps);
+      if (selected?.id === target.id) {
+        const nextSelected = nextMaps[deletedIndex] ?? nextMaps[deletedIndex - 1] ?? null;
+        setSelected(nextSelected);
+      }
+      setDeleteTarget(null);
+      pushToast("Mind map deleted successfully.", "success");
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Could not delete the map.");
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
     }
   }
 
@@ -116,6 +134,7 @@ export default function MindMapsPage() {
         title="Interactive Mind Maps"
         description="Generate a mind map from your syllabus, view it in fullscreen, and download as PNG or PDF."
       >
+        <StudySelectionBar />
         <div className="space-y-4">
           <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
             <div className="flex items-center gap-2">
@@ -139,15 +158,6 @@ export default function MindMapsPage() {
               </div>
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <SyllabusTopicSelector
-                  documents={documents}
-                  value={scope}
-                  onChange={setScope}
-                  documentId={documentId || undefined}
-                  onDocumentChange={setDocument}
-                  label="Syllabus"
-                  showScopeSelector={true}
-                />
                 <StudyField label="Map title">
                   <input
                     className={studyInputClass}
@@ -158,7 +168,7 @@ export default function MindMapsPage() {
                   />
                 </StudyField>
                 <div className="lg:col-span-2 flex flex-wrap items-center gap-3">
-                  <button type="submit" className={studyButtonClass} disabled={generating}>
+                  <button type="submit" className={studyButtonClass} disabled={!valid || generating}>
                     {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                     {generating ? "Generating mind map…" : "Generate interactive map"}
                   </button>
@@ -195,23 +205,40 @@ export default function MindMapsPage() {
             ) : (
               <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
                 {maps.map((item) => (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
-                    onClick={() => setSelected(item)}
-                    className={`min-w-[190px] rounded-lg border p-3 text-left transition ${
+                    className={`relative min-w-[200px] max-w-[250px] shrink-0 rounded-lg border transition ${
                       selected?.id === item.id
                         ? "border-foreground bg-muted"
                         : "border-border bg-muted/40 hover:border-foreground/25"
                     }`}
                   >
-                    <span className="block truncate text-sm font-semibold text-foreground">
-                      {item.title}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-muted-foreground">
-                      {item.nodes.length} nodes
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelected(item)}
+                      className="w-full p-3 pr-10 text-left"
+                    >
+                      <span className="block truncate text-sm font-semibold text-foreground">
+                        {item.title}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-muted-foreground">
+                        {item.nodes.length} nodes
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setDeleteError(null);
+                        setDeleteTarget(item);
+                      }}
+                      aria-label={`Delete ${item.title}`}
+                      title="Delete"
+                      className="absolute right-1.5 top-1.5 inline-flex h-8 w-8 items-center justify-center rounded-[6px] text-[#64748B] transition-colors hover:bg-[#FEF2F2] hover:text-[#DC2626] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -219,10 +246,14 @@ export default function MindMapsPage() {
 
           {selected ? (
             <section className="rounded-lg border border-border bg-card p-4 sm:p-5">
+              <SavedStudySource documentId={selected.document_id} units={selected.nodes.flatMap((item) => item.unit_number == null ? [] : [item.unit_number])} />
               <MindMapViewer
                 key={`${selected.id}:${selected.updated_at}`}
                 map={selected}
-                onDelete={handleDelete}
+                onDelete={() => {
+                  setDeleteError(null);
+                  setDeleteTarget(selected);
+                }}
               />
             </section>
           ) : (
@@ -231,6 +262,20 @@ export default function MindMapsPage() {
             </div>
           )}
         </div>
+        <DeleteConfirmDialog
+          open={Boolean(deleteTarget)}
+          title="Delete Mind Map?"
+          itemName={deleteTarget?.title ?? ""}
+          deleting={deleting}
+          error={deleteError}
+          onCancel={() => {
+            if (!deleting) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
+          }}
+          onConfirm={() => void confirmDelete()}
+        />
       </DashboardShell>
     </RequireAuth>
   );

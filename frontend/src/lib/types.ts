@@ -29,6 +29,8 @@ export interface PaperProgress {
   units: UnitProgress[];
 }
 
+export type ExtractionStatus = "processing" | "ready" | "failed";
+
 export interface DocumentResponse {
   document_id: string;
   original_filename: string;
@@ -46,6 +48,35 @@ export interface DocumentResponse {
   warnings: string[];
   units: UnitSummary[];
   created_at: string;
+  extraction_status: ExtractionStatus;
+  extraction_error: string | null;
+  file_available: boolean;
+  unit_count: number;
+  topic_count: number;
+  subtopic_count: number;
+}
+
+export interface SyllabusDependency {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface DocumentTopicUpdate {
+  title: string;
+  subtopics: string[];
+}
+
+export interface DocumentUnitUpdate {
+  unit_number: number;
+  title?: string;
+  topics?: DocumentTopicUpdate[];
+}
+
+export interface DocumentUpdateRequest {
+  subject_name?: string;
+  course_code?: string | null;
+  units?: DocumentUnitUpdate[];
 }
 
 export interface Question {
@@ -251,6 +282,7 @@ export interface CreatePaperMetadata {
   difficulty?: Difficulty;
   institution_name?: string;
   exam_title?: string;
+  logo_data?: string;
   selected_units?: number[];
   selected_topics?: Record<string, string[]>;
   pattern?: PatternDefinition;
@@ -303,6 +335,8 @@ export interface StudyPlanTask {
   explanation: string | null;
   notes: string | null;
   position: number;
+  start_minute?: number | null;
+  started_at?: string | null;
 }
 
 export interface StudyPlanSummary {
@@ -315,6 +349,9 @@ export interface StudyPlanSummary {
   daily_hours: number;
   status: StudyPlanStatus;
   summary: {
+    preferred_start?: string;
+    break_minutes?: number;
+    daily_minutes?: number;
     disclaimer?: string;
     available_minutes?: number;
     study_minutes?: number;
@@ -346,6 +383,49 @@ export interface StudyPlanInput {
   end_date: string;
   daily_hours: number;
   scope: StudyScope;
+  preferred_start?: string;
+  break_minutes?: number;
+}
+
+export type LearningPeriod = "today" | "week" | "month" | "last30" | "all";
+export type RecallRating = "Again" | "Hard" | "Good" | "Easy";
+export interface LearningTopic {
+  unit_number: number;
+  topic_title: string;
+  subtopic_title: string | null;
+}
+export interface LearningQuery {
+  document_id: string;
+  scope: StudyScope;
+  timezone: string;
+  period: LearningPeriod;
+  view: "revision" | "progress";
+  practice?: boolean;
+}
+export interface RecallItem extends LearningTopic {
+  due_at: string;
+  previous_id?: string;
+  status: "Overdue" | "Due Today" | "Weak Topic" | "Upcoming" | "Completed";
+  reason: string;
+  question: string;
+  options?: string[];
+  answer: string;
+  explanation: string;
+}
+export interface TopicMastery extends LearningTopic {
+  score: number;
+  last_quiz: number | null;
+  needs_attention: boolean;
+}
+export interface LearningSnapshot {
+  coverage: { completed: number; total: number };
+  quiz: { correct: number; graded: number };
+  reviews: { completed: number; due: number };
+  study_seconds: number;
+  activity: { date: string; seconds: number }[];
+  mastery: TopicMastery[];
+  queue: RecallItem[];
+  history: (LearningTopic & { rating: RecallRating; at: string; next_due: string })[];
 }
 
 export interface MindMapNode {
@@ -510,7 +590,8 @@ export interface StudyNote {
 
 export interface NoteInput {
   document_id: string;
-  unit_number: number;
+  scope?: StudyScope;
+  unit_number?: number;
   topic_title?: string | null;
   title?: string | null;
 }
@@ -581,6 +662,7 @@ export interface QuizQuestion {
   explanation: string;
   unit_number: number;
   topic_title: string | null;
+  question_type?: "Multiple Choice Questions" | "True or False" | "Fill in the Blanks";
 }
 
 export interface PracticeQuiz {
@@ -646,6 +728,8 @@ export interface StudyDashboard {
   recent_decks: FlashcardDeck[];
   recent_quizzes: PracticeQuiz[];
   upcoming_tasks: StudyPlanTask[];
+  active_plan: StudyPlanSummary | null;
+  today_tasks: StudyPlanTask[];
 }
 
 // ---------------------------------------------------------------------------

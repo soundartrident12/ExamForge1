@@ -52,6 +52,8 @@ class StudyPlanGenerateRequest(BaseModel):
     end_date: date
     daily_hours: float = Field(gt=0, le=16)
     scope: StudyScope = Field(default_factory=StudyScope)
+    preferred_start: str | None = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    break_minutes: int = Field(default=10, ge=0, le=60)
 
     @model_validator(mode="after")
     def _date_window(self) -> StudyPlanGenerateRequest:
@@ -87,6 +89,8 @@ class StudyPlanTaskOut(BaseModel):
     explanation: str | None
     notes: str | None = None
     position: int
+    start_minute: int | None = None
+    started_at: datetime | None = None
 
 
 class StudyPlanSummary(BaseModel):
@@ -114,8 +118,10 @@ class StudyPlanOut(StudyPlanSummary):
 class StudyPlanTaskUpdate(BaseModel):
     status: TaskStatus | None = None
     scheduled_date: date | None = None
-    target_minutes: int | None = Field(default=None, ge=5, le=600)
+    target_minutes: int | None = Field(default=None, ge=1, le=600)
     notes: str | None = Field(default=None, max_length=1000)
+    start_minute: int | None = Field(default=None, ge=0, le=1439)
+    start_session: bool = False
 
     @model_validator(mode="after")
     def _at_least_one(self) -> StudyPlanTaskUpdate:
@@ -349,9 +355,18 @@ class RevisionPlanOut(BaseModel):
 
 class NoteGenerateRequest(BaseModel):
     document_id: uuid.UUID
-    unit_number: int = Field(ge=1, le=50)
+    unit_number: int | None = Field(default=None, ge=1, le=50)
     topic_title: str | None = Field(default=None, max_length=255)
     title: str | None = Field(default=None, max_length=200)
+    scope: StudyScope | None = None
+
+    @model_validator(mode="after")
+    def _note_scope(self) -> NoteGenerateRequest:
+        if self.scope is None and self.unit_number is None:
+            raise ValueError("Choose a unit or an explicit study scope.")
+        if self.scope is not None and (self.unit_number is not None or self.topic_title is not None):
+            raise ValueError("Use either scope or the legacy unit and topic fields.")
+        return self
 
 
 class NoteSection(BaseModel):
@@ -362,7 +377,7 @@ class NoteSection(BaseModel):
 
 class StudyNoteUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
-    sections: list[NoteSection] | None = Field(default=None, min_length=1, max_length=30)
+    sections: list[NoteSection] | None = Field(default=None, min_length=1, max_length=5000)
     source_excerpt: str | None = Field(default=None, max_length=20000)
 
     @model_validator(mode="after")
@@ -433,6 +448,7 @@ class FlashcardDeckUpdateRequest(BaseModel):
 class FlashcardReviewRequest(BaseModel):
     rating: Optional[FlashcardRating] = None
     known: Optional[bool] = None
+    request_id: uuid.UUID | None = None
 
     @model_validator(mode="after")
     def _validate_one_present(self) -> FlashcardReviewRequest:
@@ -497,6 +513,11 @@ class QuizQuestion(BaseModel):
     explanation: str
     unit_number: int
     topic_title: str | None = None
+    subtopic_title: str | None = None
+    # Backward compatible: quizzes saved before this field existed default to MCQ.
+    question_type: Literal[
+        "Multiple Choice Questions", "True or False", "Fill in the Blanks"
+    ] = "Multiple Choice Questions"
 
 
 class PracticeQuizOut(BaseModel):
@@ -577,6 +598,8 @@ class StudyDashboardOut(BaseModel):
     recent_decks: list[FlashcardDeckOut] = Field(default_factory=list)
     recent_quizzes: list[PracticeQuizOut] = Field(default_factory=list)
     upcoming_tasks: list[StudyPlanTaskOut] = Field(default_factory=list)
+    active_plan: StudyPlanSummary | None = None
+    today_tasks: list[StudyPlanTaskOut] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

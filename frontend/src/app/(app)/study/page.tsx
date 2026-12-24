@@ -3,16 +3,16 @@
 import {
   ArrowRight,
   Brain,
-  CalendarCheck2,
   CalendarDays,
+  Check,
+  CheckCircle2,
   Clock3,
-  GraduationCap,
   Layers,
   ListChecks,
   NotebookPen,
-  RefreshCw,
-  Sparkles,
-  Timer,
+  Play,
+  Plus,
+  Square,
   TrendingUp,
 } from "lucide-react";
 import Link from "next/link";
@@ -20,70 +20,112 @@ import { useEffect, useState } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
 import { RequireAuth } from "@/components/RequireAuth";
 import {
-  StudyEmpty,
   StudyError,
   StudyLoading,
   formatMinutes,
   formatStudyDate,
-  formatStudyDateTime,
+  useStudyDate,
 } from "@/components/StudyUi";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
-import { getStudyDashboard } from "@/lib/api";
-import type { StudyDashboard } from "@/lib/types";
+import {
+  cardClass,
+  primaryClass,
+  secondaryClass,
+  serifClass,
+} from "@/components/learning/shared";
+import { getStudyDashboard, updateStudyTask } from "@/lib/api";
+import { clockLabel, parseDay } from "@/lib/studyCalendar";
+import type { StudyDashboard, StudyPlanTask } from "@/lib/types";
 
-const quickLinks = [
-  {
-    href: "/study/planner",
-    label: "Build a study plan",
-    description: "Turn your syllabus into dated study, practice and revision tasks.",
-    icon: CalendarDays,
-  },
+const tools = [
   {
     href: "/study/mind-maps",
-    label: "Explore a mind map",
-    description: "Drag, edit and save an interactive map of units, topics and subtopics.",
+    label: "Mind Maps",
+    description: "Turn units and topics into a visual map.",
     icon: Brain,
   },
   {
+    href: "/study/notes",
+    label: "AI Notes",
+    description: "Generate structured notes for quick revision.",
+    icon: NotebookPen,
+  },
+  {
     href: "/study/flashcards",
-    label: "Review flashcards",
-    description: "Use active recall and mark the cards you already know.",
+    label: "Flashcards",
+    description: "Review key terms with active recall.",
     icon: Layers,
   },
   {
     href: "/study/quizzes",
-    label: "Take a practice quiz",
-    description: "Answer MCQs, see explanations and track your score over time.",
+    label: "Practice Quiz",
+    description: "Test your recall with a quick quiz.",
     icon: ListChecks,
   },
 ];
 
-function percent(part: number, total: number): number {
-  return total ? Math.round((part / total) * 100) : 0;
+function byStartTime(a: StudyPlanTask, b: StudyPlanTask): number {
+  return (
+    (a.start_minute ?? 1440) - (b.start_minute ?? 1440) || a.position - b.position
+  );
+}
+
+function TaskStatus({ task }: { task: StudyPlanTask }) {
+  if (task.status === "completed") {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#DCFCE7] px-2.5 py-0.5 text-[11px] font-semibold text-green-800">
+        <Check className="size-3" aria-hidden />
+        Completed
+      </span>
+    );
+  }
+  if (task.status === "skipped") {
+    return (
+      <span className="inline-flex shrink-0 items-center rounded-full bg-[#F1F5F9] px-2.5 py-0.5 text-[11px] font-semibold text-[#64748B]">
+        Skipped
+      </span>
+    );
+  }
+  if (task.started_at) {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#FEF3C7] px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+        <Clock3 className="size-3" aria-hidden />
+        In progress
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex shrink-0 items-center rounded-full bg-[#F1F5F9] px-2.5 py-0.5 text-[11px] font-semibold text-[#64748B]">
+      Pending
+    </span>
+  );
 }
 
 export default function StudyDashboardPage() {
   const { teacher } = useAuth();
+  const today = useStudyDate();
   const [data, setData] = useState<StudyDashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     void getStudyDashboard()
       .then((result) => {
-        if (!cancelled) setData(result);
+        if (!cancelled) {
+          setData(result);
+          setError(null);
+        }
       })
       .catch((loadError) => {
         if (!cancelled) {
           setError(
             loadError instanceof Error
               ? loadError.message
-              : "Could not load your study dashboard.",
+              : "Could not load your study overview.",
           );
         }
       })
@@ -93,371 +135,514 @@ export default function StudyDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadToken]);
 
-  const progress = data?.progress;
-  const taskPercent = percent(
-    progress?.completed_tasks ?? 0,
-    (progress?.completed_tasks ?? 0) + (progress?.pending_tasks ?? 0),
+  const activePlan = data?.active_plan ?? null;
+  const todayTasks = [...(data?.today_tasks ?? [])].sort(byStartTime);
+  const scheduledTasks = todayTasks.filter((task) => task.status !== "skipped");
+  const todayTotal = scheduledTasks.length;
+  const todayCompleted = todayTasks.filter(
+    (task) => task.status === "completed",
+  ).length;
+  const todayPending = todayTasks.filter(
+    (task) => task.status === "pending",
+  ).length;
+  const todayPercent = todayTotal
+    ? Math.round((todayCompleted / todayTotal) * 100)
+    : 0;
+  const todayPlannedMinutes = scheduledTasks.reduce(
+    (sum, task) => sum + task.target_minutes,
+    0,
   );
+  const todayCompletedMinutes = todayTasks
+    .filter((task) => task.status === "completed")
+    .reduce((sum, task) => sum + task.target_minutes, 0);
+  const remainingToday = Math.max(0, todayTotal - todayCompleted);
+  const allCompleted = todayTotal > 0 && todayCompleted === todayTotal;
+  const runningTaskId =
+    todayTasks.find((task) => task.started_at)?.id ?? null;
+  const anyBusy = !!busyTaskId;
+
+  const fullName = teacher?.full_name?.trim() || "";
+  const firstName = fullName ? fullName.split(/\s+/)[0] : "student";
+  const currentDate = today
+    ? parseDay(today).toLocaleDateString("en-IN", {
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      })
+    : "";
+  const plannerHref = activePlan
+    ? `/study/planner?plan=${encodeURIComponent(activePlan.id)}`
+    : "/study/planner";
+  const progressNote =
+    todayTotal === 0
+      ? "No tasks scheduled for today."
+      : allCompleted
+        ? "All tasks completed for today."
+        : `${remainingToday} ${remainingToday === 1 ? "task" : "tasks"} remaining today.`;
+
   const stats = [
     {
-      label: "Active plans",
-      value: progress?.active_plan_count ?? 0,
-      note: `${progress?.plan_count ?? 0} saved`,
-      icon: CalendarCheck2,
-    },
-    {
-      label: "Tasks completed",
-      value: progress?.completed_tasks ?? 0,
-      note: `${progress?.pending_tasks ?? 0} pending`,
-      icon: TrendingUp,
-    },
-    {
-      label: "Study time done",
-      value: formatMinutes(progress?.completed_minutes ?? 0),
-      note: `of ${formatMinutes(progress?.planned_minutes ?? 0)} planned`,
-      icon: Clock3,
-    },
-    {
-      label: "Quiz average",
-      value: `${progress?.quiz_average ?? 0}%`,
-      note: `${progress?.quiz_attempts ?? 0} attempts`,
+      label: "Today's Tasks",
+      value: String(todayTotal),
+      note:
+        todayTotal === 0
+          ? "Nothing scheduled today"
+          : todayPending > 0
+            ? `${todayPending} pending`
+            : "All tasks completed",
       icon: ListChecks,
+      iconClass: "bg-[#DBEAFE] text-[#2563EB]",
+    },
+    {
+      label: "Completed Tasks",
+      value: String(todayCompleted),
+      note:
+        todayTotal === 0
+          ? "Nothing completed today"
+          : `of ${todayTotal} scheduled today`,
+      icon: CheckCircle2,
+      iconClass: "bg-[#DCFCE7] text-green-700",
+    },
+    {
+      label: "Study Time",
+      value: formatMinutes(todayCompletedMinutes),
+      note:
+        todayPlannedMinutes === 0
+          ? "No time planned today"
+          : `of ${formatMinutes(todayPlannedMinutes)} planned today`,
+      icon: Clock3,
+      iconClass: "bg-[#FEF3C7] text-amber-800",
     },
   ];
 
+  async function patchTask(
+    task: StudyPlanTask,
+    patch: Parameters<typeof updateStudyTask>[2],
+  ) {
+    if (!activePlan || busyTaskId) return;
+    const planId = activePlan.id;
+    const scheduledDate = task.scheduled_date;
+    setBusyTaskId(task.id);
+    setActionError(null);
+    try {
+      const updated = await updateStudyTask(planId, task.id, patch);
+      setData((current) => {
+        if (!current) return current;
+        return {
+          ...current,
+          active_plan: updated,
+          today_tasks: updated.tasks
+            .filter((item) => item.scheduled_date === scheduledDate)
+            .sort(byStartTime),
+        };
+      });
+    } catch (patchError) {
+      setActionError(
+        patchError instanceof Error
+          ? patchError.message
+          : "The task could not be updated.",
+      );
+    } finally {
+      setBusyTaskId(null);
+    }
+  }
+
   return (
     <RequireAuth>
-      <DashboardShell
-        title="Study Overview"
-        description="Your AI learning and planning workspace. It shares your teacher login and extracted syllabus, while all plans, notes and progress stay private to your account."
-        actions={
-          <Button asChild>
-            <Link href="/study/planner">
-              <Sparkles />
+      <DashboardShell academic flush>
+        <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+          <header className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <h1 className={serifClass + " text-2xl sm:text-3xl"}>
+                Study Overview
+              </h1>
+              {currentDate ? (
+                <p className="mt-1 text-sm text-[#64748B]">{currentDate}</p>
+              ) : null}
+            </div>
+            <Link
+              href="/study/planner"
+              className={primaryClass + " shrink-0 self-start sm:self-auto"}
+            >
+              <Plus className="size-4" aria-hidden />
               Plan my study
             </Link>
-          </Button>
-        }
-      >
-        {error ? (
-          <StudyError message={error} />
-        ) : loading ? (
-          <StudyLoading label="Assembling your study overview…" />
-        ) : !data || !progress ? (
-          <StudyEmpty
-            title="Your study workspace is ready"
-            description="Generate your first study plan from an uploaded syllabus to see progress here."
-          />
-        ) : (
-          <div className="space-y-4">
-            <Card>
-              <CardContent className="flex flex-col gap-5 p-5 sm:p-6 lg:flex-row lg:items-start lg:justify-between">
-                <div className="min-w-0 max-w-2xl">
-                  <Badge variant="muted">
-                    <GraduationCap />
-                    One login · two workspaces
-                  </Badge>
-                  <h2 className="mt-3 text-xl font-semibold tracking-tight text-foreground">
-                    Keep learning, {teacher?.full_name?.split(" ")[0] || "teacher"}.
-                  </h2>
-                  <p className="mt-1.5 text-sm leading-6 text-muted-foreground">
-                    {progress.syllabus_count
-                      ? `${progress.syllabus_count} syllabus file(s), ${progress.unit_count} units and ${progress.topic_count} topics are ready to study.`
-                      : "Upload a syllabus in the Exam workspace, then come back here to build a plan."}
-                  </p>
-                </div>
-                <div className="w-full shrink-0 rounded-lg border border-border bg-muted/40 p-4 lg:w-64">
-                  <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
-                    <span>Task progress</span>
-                    <span className="font-semibold tabular-nums text-foreground">
-                      {taskPercent}%
-                    </span>
-                  </div>
-                  <div className="mt-2">
-                    <Progress value={taskPercent} />
-                  </div>
-                  <p className="mt-3 text-xs leading-5 text-muted-foreground">
-                    {progress.notes_count} notes · {progress.mind_map_count} mind maps ·{" "}
-                    {progress.schedule_count} schedules
-                  </p>
-                </div>
-              </CardContent>
-            </Card>
+          </header>
 
-            <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              {stats.map((item) => (
-                <Card key={item.label} className="stat-card">
-                  <CardContent className="p-5">
+          {error ? (
+            <div className="space-y-3">
+              <StudyError message={error} />
+              <button
+                type="button"
+                className={secondaryClass}
+                onClick={() => {
+                  setLoading(true);
+                  setError(null);
+                  setReloadToken((value) => value + 1);
+                }}
+              >
+                Try again
+              </button>
+            </div>
+          ) : loading || !data ? (
+            <StudyLoading label="Loading your study overview…" />
+          ) : (
+            <div className="space-y-5">
+              <section className={cardClass + " p-5 sm:p-6"} aria-label="Welcome">
+                <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="min-w-0">
+                    <h2 className={serifClass + " text-xl sm:text-2xl"}>
+                      Welcome back, {firstName}.
+                    </h2>
+                    <p className="mt-1.5 text-sm leading-6 text-[#414F60]">
+                      You have{" "}
+                      <span className="font-semibold text-[#28384B]">
+                        {todayTotal} {todayTotal === 1 ? "task" : "tasks"}
+                      </span>{" "}
+                      scheduled today and{" "}
+                      <span className="font-semibold text-[#28384B]">
+                        {todayCompleted} completed
+                      </span>
+                      .
+                    </p>
+                  </div>
+                  <div className="w-full shrink-0 lg:w-80">
+                    <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#64748B]">
+                      <span>Daily progress</span>
+                      <span className="font-semibold tabular-nums text-[#28384B]">
+                        {todayPercent}%
+                      </span>
+                    </div>
+                    <progress
+                      className="study-goal-track mt-2 block h-2.5 w-full"
+                      aria-label="Daily study progress"
+                      value={todayCompleted}
+                      max={todayTotal || 1}
+                    />
+                    <p className="mt-2 text-xs text-[#64748B]">{progressNote}</p>
+                  </div>
+                </div>
+              </section>
+
+              <section
+                className="grid gap-4 sm:grid-cols-3"
+                aria-label="Today's summary"
+              >
+                {stats.map((item) => (
+                  <div key={item.label} className={cardClass + " p-5"}>
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
+                        <p className="text-xs font-medium text-[#64748B]">
                           {item.label}
                         </p>
-                        <p className="mt-2 truncate text-3xl font-semibold tracking-tight text-foreground">
+                        <p className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums text-[#28384B]">
                           {item.value}
                         </p>
                       </div>
-                      <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                        <item.icon className="size-5" />
+                      <span
+                        className={
+                          "grid size-10 shrink-0 place-items-center rounded-lg " +
+                          item.iconClass
+                        }
+                      >
+                        <item.icon className="size-5" aria-hidden />
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-muted-foreground">{item.note}</p>
-                  </CardContent>
-                </Card>
-              ))}
-            </section>
-
-            <div className="grid gap-4 xl:grid-cols-[1.2fr_.8fr]">
-              <Card className="min-w-0">
-                <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
-                  <div>
-                    <CardTitle>Today&apos;s study tasks</CardTitle>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Scheduled for{" "}
-                      {formatStudyDate(new Date().toISOString().slice(0, 10))}
-                    </p>
+                    <p className="mt-2 text-xs text-[#64748B]">{item.note}</p>
                   </div>
-                  <Link
-                    href="/study/planner"
-                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-foreground hover:underline"
+                ))}
+              </section>
+
+              <section aria-labelledby="today-plan-heading">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h2
+                    id="today-plan-heading"
+                    className={serifClass + " text-xl sm:text-2xl"}
                   >
-                    Open planner <ArrowRight className="size-3.5" />
+                    Today&apos;s Study Plan
+                  </h2>
+                  <Link
+                    href={plannerHref}
+                    className="inline-flex items-center gap-1 text-sm font-semibold text-[#2563EB] hover:text-[#1D4ED8] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                  >
+                    View Planner
+                    <ArrowRight className="size-4" aria-hidden />
                   </Link>
-                </CardHeader>
-                <CardContent>
-                  {data.upcoming_tasks.length ? (
-                    <ul className="space-y-2">
-                      {data.upcoming_tasks.map((task) => (
-                        <li
-                          key={task.id}
-                          className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <p className="w-full truncate text-sm font-medium text-foreground">
-                              {task.topic_title}
-                              {task.subtopic_title ? ` → ${task.subtopic_title}` : ""}
-                            </p>
-                            <p className="mt-0.5 text-[11px] text-muted-foreground">
-                              Unit {task.unit_number} · {task.kind} · {task.priority} priority
-                            </p>
-                          </div>
-                          <span className="rounded-full bg-background px-2.5 py-1 text-[11px] font-medium text-foreground ring-1 ring-border">
-                            {formatMinutes(task.target_minutes)}
+                </div>
+
+                <div className={cardClass + " p-4 sm:p-5"}>
+                  {activePlan ? (
+                    <>
+                      <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3">
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#64748B]">
+                            Active plan
+                          </p>
+                          <h3 className="mt-0.5 break-words text-base font-semibold text-[#28384B]">
+                            {activePlan.title}
+                          </h3>
+                          <p className="mt-1 text-xs leading-5 text-[#64748B]">
+                            {formatStudyDate(activePlan.start_date)} –{" "}
+                            {formatStudyDate(activePlan.end_date)} ·{" "}
+                            {activePlan.completed_count}/{activePlan.task_count}{" "}
+                            tasks completed
+                          </p>
+                        </div>
+                        {todayTotal > 0 ? (
+                          <span className="inline-flex shrink-0 items-center rounded-full bg-[#DBEAFE] px-3 py-1 text-xs font-semibold text-[#1D4ED8]">
+                            {todayCompleted} of {todayTotal} today
                           </span>
-                        </li>
-                      ))}
-                    </ul>
+                        ) : null}
+                      </div>
+
+                      {allCompleted ? (
+                        <div
+                          role="status"
+                          className="mt-4 flex items-start gap-2 rounded-lg bg-[#DCFCE7] px-4 py-3 text-sm text-green-800"
+                        >
+                          <CheckCircle2
+                            className="mt-0.5 size-4 shrink-0"
+                            aria-hidden
+                          />
+                          <p>
+                            <span className="font-semibold">
+                              All tasks completed for today.
+                            </span>{" "}
+                            Nice work — your plan for today is done.
+                          </p>
+                        </div>
+                      ) : null}
+
+                      {actionError ? (
+                        <div className="mt-4">
+                          <StudyError message={actionError} />
+                        </div>
+                      ) : null}
+
+                      {todayTasks.length ? (
+                        <ol className="mt-4 space-y-2.5">
+                          {todayTasks.map((task) => {
+                            const running = !!task.started_at;
+                            const accent =
+                              task.status === "completed"
+                                ? "#16a34a"
+                                : task.kind === "revision"
+                                  ? "#8b5cf6"
+                                  : "#2563eb";
+                            return (
+                              <li
+                                key={task.id}
+                                className="min-w-0 rounded-xl border border-l-4 border-[#E2E8F0] bg-white px-4 py-3.5"
+                                style={{ borderLeftColor: accent }}
+                              >
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <h3 className="min-w-0 break-words text-sm font-semibold text-[#28384B] sm:text-base">
+                                        {task.subtopic_title || task.topic_title}
+                                      </h3>
+                                      <TaskStatus task={task} />
+                                    </div>
+                                    <p className="mt-1 break-words text-xs leading-5 text-[#64748B]">
+                                      Unit {task.unit_number}
+                                      {task.unit_title
+                                        ? ` · ${task.unit_title}`
+                                        : ""}
+                                      {task.subtopic_title
+                                        ? ` · ${task.topic_title}`
+                                        : ""}
+                                    </p>
+                                    <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
+                                      <span className="inline-flex items-center gap-1">
+                                        <Clock3
+                                          className="size-3.5"
+                                          aria-hidden
+                                        />
+                                        {task.start_minute != null
+                                          ? `${clockLabel(task.start_minute)} · `
+                                          : ""}
+                                        {formatMinutes(task.target_minutes)}
+                                      </span>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="capitalize">
+                                        {task.kind}
+                                      </span>
+                                    </p>
+                                  </div>
+                                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                                    {task.status === "pending" && !running ? (
+                                      <button
+                                        type="button"
+                                        className={primaryClass}
+                                        disabled={anyBusy || !!runningTaskId}
+                                        title={
+                                          runningTaskId
+                                            ? "Complete or stop your running session first."
+                                            : undefined
+                                        }
+                                        onClick={() =>
+                                          void patchTask(task, {
+                                            start_session: true,
+                                          })
+                                        }
+                                      >
+                                        <Play
+                                          className="size-4"
+                                          aria-hidden
+                                        />
+                                        Start Study
+                                      </button>
+                                    ) : null}
+                                    {task.status === "pending" && running ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className={primaryClass}
+                                          disabled={anyBusy}
+                                          onClick={() =>
+                                            void patchTask(task, {
+                                              status: "completed",
+                                            })
+                                          }
+                                        >
+                                          <Check
+                                            className="size-4"
+                                            aria-hidden
+                                          />
+                                          Finish
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={
+                                            secondaryClass + " !px-2.5"
+                                          }
+                                          disabled={anyBusy}
+                                          aria-label="Stop session without completing"
+                                          title="Stop session"
+                                          onClick={() =>
+                                            void patchTask(task, {
+                                              status: "pending",
+                                            })
+                                          }
+                                        >
+                                          <Square
+                                            className="size-4"
+                                            aria-hidden
+                                          />
+                                        </button>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      ) : (
+                        <div className="mt-4 rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] px-4 py-6 text-center">
+                          <p className="text-sm font-medium text-[#28384B]">
+                            No sessions scheduled for today
+                          </p>
+                          <p className="mx-auto mt-1 max-w-md text-xs leading-5 text-[#64748B]">
+                            Your active plan has no tasks for today. Open the
+                            planner to review upcoming sessions or adjust your
+                            timetable.
+                          </p>
+                        </div>
+                      )}
+                    </>
                   ) : (
-                    <div className="rounded-lg border border-dashed border-border bg-muted/30 px-4 py-8 text-center text-sm text-muted-foreground">
-                      Nothing scheduled for today. Open a saved plan or build a new one.
+                    <div className="flex flex-col gap-4 rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-[#DBEAFE] text-[#2563EB]">
+                          <CalendarDays className="size-5" aria-hidden />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#28384B]">
+                            No active study plan
+                          </p>
+                          <p className="mt-1 text-sm leading-6 text-[#64748B]">
+                            Create a study plan from your syllabus to see
+                            today&apos;s topics and start studying.
+                          </p>
+                        </div>
+                      </div>
+                      <Link
+                        href="/study/planner"
+                        className={
+                          primaryClass + " shrink-0 self-start sm:self-auto"
+                        }
+                      >
+                        <Plus className="size-4" aria-hidden />
+                        Create Study Plan
+                      </Link>
                     </div>
                   )}
-                </CardContent>
-              </Card>
-
-              <Card className="min-w-0">
-                <CardHeader>
-                  <CardTitle>Saved plans</CardTitle>
-                  <p className="text-xs text-muted-foreground">
-                    Reopen any plan to update tasks and export it.
-                  </p>
-                </CardHeader>
-                <CardContent>
-                  {data.recent_plans.length ? (
-                    <ul className="space-y-2">
-                      {data.recent_plans.map((plan) => (
-                        <li key={plan.id}>
-                          <Link
-                            href={`/study/planner?plan=${plan.id}`}
-                            className="block rounded-lg border border-border bg-background p-3 transition hover:bg-muted/50"
-                          >
-                            <div className="flex min-w-0 items-start justify-between gap-2">
-                              <p className="min-w-0 truncate text-sm font-medium text-foreground">
-                                {plan.title}
-                              </p>
-                              <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-                                {plan.status}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-[11px] text-muted-foreground">
-                              {formatStudyDate(plan.start_date)} →{" "}
-                              {formatStudyDate(plan.end_date)} · {plan.completed_count}/
-                              {plan.task_count} tasks
-                            </p>
-                          </Link>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="rounded-lg border border-dashed border-border bg-muted/30 px-4 py-8 text-center text-sm text-muted-foreground">
-                      No plans yet.
-                    </p>
-                  )}
-                </CardContent>
-              </Card>
-            </div>
-
-            <section className="grid gap-3 sm:grid-cols-2">
-              {quickLinks.map((item) => (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className="group flex min-w-0 items-start gap-3 rounded-lg border border-border bg-card p-4 transition hover:border-foreground/20 hover:bg-muted/40"
-                >
-                  <span className="grid size-9 shrink-0 place-items-center rounded-md border border-border bg-background text-muted-foreground transition group-hover:bg-foreground group-hover:text-background">
-                    <item.icon className="size-4" />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium text-foreground">
-                      {item.label}
-                    </span>
-                    <span className="mt-0.5 block text-xs leading-5 text-muted-foreground">
-                      {item.description}
-                    </span>
-                  </span>
-                  <ArrowRight className="mt-2 size-4 shrink-0 text-muted-foreground transition group-hover:translate-x-0.5 group-hover:text-foreground" />
-                </Link>
-              ))}
-            </section>
-
-            <section className="grid gap-4 lg:grid-cols-3">
-              <Card className="min-w-0">
-                <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
-                  <CardTitle className="text-sm">Recent notes</CardTitle>
-                  <NotebookPen className="size-4 text-muted-foreground" />
-                </CardHeader>
-                <CardContent>
-                  {data.recent_notes.length ? (
-                    <ul className="space-y-2">
-                      {data.recent_notes.map((note) => (
-                        <li key={note.id}>
-                          <Link
-                            href={`/study/notes?note=${note.id}`}
-                            className="block rounded-md bg-muted/50 px-3 py-2 text-xs transition hover:bg-muted"
-                          >
-                            <span className="block font-medium text-foreground">
-                              {note.title}
-                            </span>
-                            <span className="text-[11px] text-muted-foreground">
-                              Unit {note.unit_number} · {note.generation_source}
-                            </span>
-                          </Link>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">No notes yet.</p>
-                  )}
-                </CardContent>
-              </Card>
-              <Card className="min-w-0">
-                <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
-                  <CardTitle className="text-sm">Flashcards</CardTitle>
-                  <Layers className="size-4 text-muted-foreground" />
-                </CardHeader>
-                <CardContent>
-                  {data.recent_decks.length ? (
-                    <ul className="space-y-2">
-                      {data.recent_decks.map((deck) => (
-                        <li key={deck.id}>
-                          <Link
-                            href={`/study/flashcards?deck=${deck.id}`}
-                            className="block rounded-md bg-muted/50 px-3 py-2 text-xs transition hover:bg-muted"
-                          >
-                            <span className="block font-medium text-foreground">
-                              {deck.title}
-                            </span>
-                            <span className="text-[11px] text-muted-foreground">
-                              {deck.known_count}/{deck.total_count} known
-                            </span>
-                          </Link>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">No decks yet.</p>
-                  )}
-                </CardContent>
-              </Card>
-              <Card className="min-w-0">
-                <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
-                  <CardTitle className="text-sm">Practice quizzes</CardTitle>
-                  <RefreshCw className="size-4 text-muted-foreground" />
-                </CardHeader>
-                <CardContent>
-                  {data.recent_quizzes.length ? (
-                    <ul className="space-y-2">
-                      {data.recent_quizzes.map((quiz) => (
-                        <li key={quiz.id}>
-                          <Link
-                            href={`/study/quizzes?quiz=${quiz.id}`}
-                            className="block rounded-md bg-muted/50 px-3 py-2 text-xs transition hover:bg-muted"
-                          >
-                            <span className="block font-medium text-foreground">
-                              {quiz.title}
-                            </span>
-                            <span className="text-[11px] text-muted-foreground">
-                              {quiz.questions.length} questions ·{" "}
-                              {formatStudyDateTime(quiz.created_at)}
-                            </span>
-                          </Link>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">No quizzes yet.</p>
-                  )}
-                </CardContent>
-              </Card>
-            </section>
-
-            <Card className="min-w-0">
-              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                <CardTitle className="text-base">This week&apos;s planned minutes</CardTitle>
-                <Link
-                  href="/study/progress"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-foreground hover:underline"
-                >
-                  Full progress tracker <ArrowRight className="size-3.5" />
-                </Link>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-7 gap-2">
-                  {Object.entries(progress.weekly_minutes).map(([day, minutes]) => {
-                    const max = Math.max(1, ...Object.values(progress.weekly_minutes));
-                    const height = Math.max(4, Math.round((minutes / max) * 76));
-                    return (
-                      <div key={day} className="flex flex-col items-center gap-2">
-                        <div className="flex h-20 w-full items-end rounded-md bg-muted p-1">
-                          <div
-                            className="w-full rounded-sm bg-foreground"
-                            style={{ height }}
-                            title={`${minutes} minutes`}
-                          />
-                        </div>
-                        <span className="text-[10px] font-medium text-muted-foreground">
-                          {new Date(`${day}T00:00:00`).toLocaleDateString("en-IN", {
-                            weekday: "short",
-                          })}
-                        </span>
-                      </div>
-                    );
-                  })}
                 </div>
-              </CardContent>
-            </Card>
+              </section>
 
-            <div className="flex items-start gap-2 rounded-lg border border-border bg-muted/40 p-4 text-xs leading-5 text-muted-foreground">
-              <Timer className="mt-0.5 size-4 shrink-0" />
-              <p>
-                Priority and time suggestions are study-effort recommendations based on
-                syllabus structure — not examination predictions.
-              </p>
+              <section aria-labelledby="quick-tools-heading">
+                <h2
+                  id="quick-tools-heading"
+                  className={serifClass + " mb-3 text-xl sm:text-2xl"}
+                >
+                  Quick Study Tools
+                </h2>
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  {tools.map((item) => (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      className="group flex min-w-0 flex-col rounded-xl border border-[#E2E8F0] bg-white p-3.5 transition hover:border-[#BFDBFE] hover:bg-[#F8FAFC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:p-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-[#DBEAFE] text-[#2563EB]">
+                          <item.icon className="size-5" aria-hidden />
+                        </span>
+                        <ArrowRight
+                          className="size-4 shrink-0 text-[#64748B] transition group-hover:translate-x-0.5 group-hover:text-[#2563EB]"
+                          aria-hidden
+                        />
+                      </div>
+                      <span className="mt-3 break-words text-sm font-semibold text-[#28384B]">
+                        {item.label}
+                      </span>
+                      <span className="mt-0.5 break-words text-xs leading-5 text-[#64748B]">
+                        {item.description}
+                      </span>
+                    </Link>
+                  ))}
+                </div>
+              </section>
+
+              <Link
+                href="/study/progress"
+                className="group flex min-w-0 items-center justify-between gap-4 rounded-xl border border-[#E2E8F0] bg-white p-5 transition hover:border-[#BFDBFE] hover:bg-[#F8FAFC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+              >
+                <span className="flex min-w-0 items-start gap-3">
+                  <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-[#DBEAFE] text-[#2563EB]">
+                    <TrendingUp className="size-5" aria-hidden />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-sm font-semibold text-[#28384B] sm:text-base">
+                      Learning Progress
+                    </span>
+                    <span className="mt-0.5 block text-sm leading-6 text-[#64748B]">
+                      View performance, topic mastery and revision needs.
+                    </span>
+                  </span>
+                </span>
+                <ArrowRight
+                  className="size-4 shrink-0 text-[#64748B] transition group-hover:translate-x-0.5 group-hover:text-[#2563EB]"
+                  aria-hidden
+                />
+              </Link>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </DashboardShell>
     </RequireAuth>
   );

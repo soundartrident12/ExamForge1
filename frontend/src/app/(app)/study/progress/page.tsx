@@ -1,338 +1,123 @@
-"use client";
+﻿"use client";
 
-import {
-  ArrowRight,
-  BookOpenCheck,
-  Brain,
-  CalendarDays,
-  CheckCircle2,
-  Clock3,
-  Layers,
-  ListChecks,
-  NotebookPen,
-  RefreshCw,
-  TrendingUp,
-} from "lucide-react";
-import { motion } from "framer-motion";
-import Link from "next/link";
-import { useEffect, useState } from "react";
+import { BarChart3 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { DashboardShell } from "@/components/DashboardShell";
-import { RequireAuth } from "@/components/RequireAuth";
-import {
-  StudyEmpty,
-  StudyError,
-  StudyLoading,
-  formatMinutes,
-  formatStudyDate,
-} from "@/components/StudyUi";
-import { getStudyProgress } from "@/lib/api";
-import type { StudyProgress } from "@/lib/types";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
+import { StudyError, StudyLoading } from "@/components/StudyUi";
+import { applyLearningTopic, cardClass, durationLabel, fieldClass, primaryClass, referenceKey, serifClass, topicLabel, useLearningSnapshot } from "@/components/learning/shared";
+import { parseDay } from "@/lib/studyCalendar";
+import type { LearningPeriod, LearningSnapshot } from "@/lib/types";
+import { useState } from "react";
 
-function percent(part: number, total: number): number {
-  return total ? Math.round((part / total) * 100) : 0;
+const periods: [LearningPeriod, string][] = [["today", "Today"], ["week", "This Week"], ["month", "This Month"], ["last30", "Last 30 Days"], ["all", "All Time"]];
+const emptyText = "text-sm leading-6 text-slate-600";
+const percent = (numerator: number, denominator: number) => denominator ? Math.round(numerator * 100 / denominator) + "%" : "No data yet";
+
+export default function LearningProgressPage() {
+  const [period, setPeriod] = useState<LearningPeriod>("week");
+  const [navigationError, setNavigationError] = useState("");
+  const router = useRouter();
+  const { selection, data, loading, error, refresh } = useLearningSnapshot("progress", period);
+  const metrics = [
+    ["Syllabus Coverage", data ? percent(data.coverage.completed, data.coverage.total) : "No data yet"],
+    ["Quiz Accuracy", data ? percent(data.quiz.correct, data.quiz.graded) : "No data yet"],
+    ["Reviews Completed", data?.reviews.due ? data.reviews.completed + "/" + data.reviews.due : "No data yet"],
+    ["Study Time", data?.study_seconds ? durationLabel(data.study_seconds) : "No data yet"],
+  ];
+  const attention = data?.mastery.filter((topic) => topic.needs_attention).sort((a, b) => a.score - b.score) || [];
+
+  return <DashboardShell academic title="Learning Progress" actions={
+    <label className="min-w-36"><span className="sr-only">Reporting period</span><select className={fieldClass + " !mt-0"} value={period} onChange={(event) => setPeriod(event.target.value as LearningPeriod)}>{periods.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+  }>
+    <StudySelectionBar />
+    {!selection.valid && <p className="mb-4 text-sm text-slate-600">Select study material to view its learning activity.</p>}
+    {error && <div className="mb-4 space-y-2"><StudyError message={error} /><button type="button" className="text-sm font-semibold text-blue-700" onClick={refresh}>Try again</button></div>}
+    {navigationError && <StudyError message={navigationError} />}
+    <section aria-label="Learning summary" className={cardClass + " mb-5 grid grid-cols-2 divide-slate-200 sm:grid-cols-4"} aria-busy={loading}>
+      {metrics.map(([label, value], index) => <div key={label} className={"min-w-0 px-4 py-4 sm:px-5 " + (index % 2 === 1 ? "border-l border-slate-200 " : "") + (index > 1 ? "border-t border-slate-200 sm:border-t-0 " : "") + (index === 2 ? "sm:border-l " : "")}>
+        <p className="text-xs font-medium text-slate-600 sm:text-sm" title={index === 0 ? "Distinct topics with a completed study session divided by the number of selected topics." : undefined}>{label}</p>
+        <p className={value === "No data yet" ? "mt-2 text-sm font-semibold text-slate-500" : serifClass + " mt-1 text-2xl !text-blue-700 sm:text-3xl"}>{value}</p>
+      </div>)}
+    </section>
+    {loading && !data && <StudyLoading label="Loading learning activity..." />}
+    <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      <section className={cardClass + " p-4 sm:p-5"}>
+        <h2 className="mb-4 text-lg font-semibold">Study Activity</h2>
+        {data?.study_seconds ? <StudyChart records={data.activity} /> :
+          <div className="flex min-h-36 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-200 px-4 text-center">
+            <BarChart3 className="size-5 text-slate-500" />
+            <p className="text-sm font-medium">No timed study sessions in this period</p>
+            <p className={emptyText}>Start and finish a session in Study Planner to record its duration.</p>
+          </div>}
+      </section>
+      <section className={cardClass + " p-4 sm:p-5"}>
+        <h2 className="mb-3 text-lg font-semibold">Topic Mastery</h2>
+        {data?.mastery.length ? <>
+          <ul className="max-h-[23rem] space-y-3 overflow-y-auto pr-1">
+            {data.mastery.map((topic) => <li key={referenceKey(topic)}>
+              <div className="mb-1 flex items-start justify-between gap-2 text-sm"><span className="min-w-0 break-words font-medium" title={"Unit " + topic.unit_number}>{topicLabel(topic)}</span><span className="shrink-0 font-semibold tabular-nums">{topic.score}%</span></div>
+              <meter min={0} max={100} value={topic.score} aria-label={topicLabel(topic) + " mastery"} className="sr-only" />
+              <div aria-hidden className="h-2 overflow-hidden rounded-full bg-slate-200"><div className={"h-full rounded-full " + (topic.score >= 80 ? "bg-green-600" : topic.score >= 70 ? "bg-blue-600" : topic.score >= 55 ? "bg-amber-600" : "bg-red-600")} style={{ width: topic.score + "%" }} /></div>
+            </li>)}
+          </ul>
+          <details className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-600"><summary className="cursor-pointer font-medium text-blue-700">How mastery is calculated</summary><p className="mt-2 leading-relaxed">Each available source has equal weight. We average quiz accuracy, attributable flashcard recall, and revision ratings from the selected period. Ratings are scored at 0, 40, 80 and 100 for Again, Hard, Good and Easy. Topics without evidence are omitted.</p></details>
+        </> : <p className={emptyText}>No attributable quiz answers, flashcard reviews, or recall ratings in this period.</p>}
+      </section>
+    </div>
+    <section className={cardClass + " mt-5 p-4 sm:p-5"}>
+      <h2 className="mb-3 text-lg font-semibold">Needs Attention</h2>
+      {!attention.length ? <p className={emptyText}>No topics with at least two graded answers and accuracy below 70% in this period.</p> :
+        <table className="w-full table-fixed border-collapse text-left text-sm">
+          <thead className="bg-slate-100 text-xs text-slate-600"><tr><th className="w-1/2 rounded-l-md p-2 sm:p-3">Topic</th><th className="p-2 sm:p-3">Last Quiz</th><th className="rounded-r-md p-2 sm:p-3">Action</th></tr></thead>
+          <tbody className="divide-y divide-slate-200">{attention.map((topic) => <tr key={referenceKey(topic)}><th scope="row" className="break-words p-2 font-medium sm:p-3">{topicLabel(topic)}<span className="block text-xs text-slate-500">Unit {topic.unit_number}</span></th><td className="p-2 font-semibold tabular-nums text-amber-800 sm:p-3">{topic.last_quiz == null ? "—" : topic.last_quiz + "%"}</td><td className="p-2 sm:p-3"><button className={primaryClass + " !px-2 sm:!px-4"} onClick={() => {
+            if (!applyLearningTopic(selection, topic)) { setNavigationError("This topic no longer exists in the extracted outline."); return; }
+            router.push("/study/revision?practice=1");
+          }}>Review</button></td></tr>)}</tbody>
+        </table>}
+    </section>
+  </DashboardShell>;
 }
 
-function Ring({ value, label }: { value: number; label: string }) {
-  const circumference = 2 * Math.PI * 42;
-  const offset = circumference - (Math.min(100, Math.max(0, value)) / 100) * circumference;
-  return (
-    <div className="relative h-32 w-32">
-      <svg viewBox="0 0 100 100" className="h-full w-full -rotate-90">
-        <circle cx="50" cy="50" r="42" fill="none" stroke="#f0f0f0" strokeWidth="10" />
-        <circle
-          cx="50"
-          cy="50"
-          r="42"
-          fill="none"
-          stroke="url(#studyRing)"
-          strokeWidth="10"
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={offset}
-          className="transition-all duration-700"
-        />
-        <defs>
-          <linearGradient id="studyRing" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#a3a3a3" />
-            <stop offset="100%" stopColor="#171717" />
-          </linearGradient>
-        </defs>
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className="text-2xl font-semibold tracking-[-0.04em] text-foreground">
-          {value}%
-        </span>
-        <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
-          {label}
-        </span>
+function StudyChart({ records }: { records: LearningSnapshot["activity"] }) {
+  const [focused, setFocused] = useState<string | null>(null);
+  const long = records.length > 31;
+  const grouped = new Map<string, number>();
+  for (const item of records) {
+    const key = long ? item.date.slice(0, 7) + "-01" : item.date;
+    grouped.set(key, (grouped.get(key) || 0) + item.seconds);
+  }
+  const bars = [...grouped].map(([date, seconds]) => ({
+    date, seconds,
+    short: parseDay(date).toLocaleDateString("en", long ? { month: "short", year: "2-digit" } : { day: "numeric", month: "short" }),
+    label: parseDay(date).toLocaleDateString("en", long ? { month: "long", year: "numeric" } : { weekday: "long", day: "numeric", month: "long", year: "numeric" }),
+  }));
+  const observedMax = Math.max(...bars.map((item) => item.seconds));
+  const stepSeconds = observedMax >= 60 ? Math.ceil(observedMax / 240) * 60 : Math.max(1, Math.ceil(observedMax / 4));
+  const maxSeconds = stepSeconds * 4;
+  const inspected = bars.find((item) => item.date === focused);
+  return <figure aria-label="Recorded study duration">
+    <figcaption className="mb-2 flex min-h-6 items-center justify-between gap-2 text-xs text-slate-600">
+      <span>Minutes</span>
+      {inspected && <span className="rounded bg-blue-50 px-2 py-1 font-medium text-blue-800" role="status">{inspected.label} · {inspected.seconds < 60 ? inspected.seconds + " sec" : durationLabel(inspected.seconds)}</span>}
+    </figcaption>
+    <div className="relative grid h-52 grid-cols-[2rem_minmax(0,1fr)] gap-2">
+      <div className="relative text-right text-[10px] text-slate-600">
+        {[0, 1, 2, 3, 4].map((step) => <span key={step} className="absolute right-0 translate-y-1/2 tabular-nums" style={{ bottom: step * 25 + "%" }}>{Number((stepSeconds * step / 60).toFixed(2))}</span>)}
+      </div>
+      <div className="relative min-w-0 border-l border-slate-300">
+        {[0, 1, 2, 3, 4].map((step) => <div key={step} className="absolute inset-x-0 border-t border-slate-200" style={{ bottom: step * 25 + "%" }} />)}
+        <div className="relative flex h-full items-stretch justify-around gap-px px-0.5 sm:gap-1">
+          {bars.map((item) => <button key={item.date} title={item.label + " · " + durationLabel(item.seconds)} aria-label={item.label + ", " + durationLabel(item.seconds)}
+            onMouseEnter={() => setFocused(item.date)} onMouseLeave={() => setFocused(null)} onFocus={() => setFocused(item.date)} onBlur={() => setFocused(null)} onClick={() => setFocused(item.date)}
+            className="group relative flex min-w-0 flex-1 items-end justify-center rounded-t focus-visible:outline-2 focus-visible:outline-blue-600">
+            <span className="w-4/5 max-w-16 rounded-t bg-blue-600 group-hover:bg-blue-800" style={{ height: item.seconds / maxSeconds * 100 + "%" }} />
+          </button>)}
+        </div>
       </div>
     </div>
-  );
-}
-
-export default function StudyProgressPage() {
-  const [progress, setProgress] = useState<StudyProgress | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void getStudyProgress()
-      .then((result) => {
-        if (!cancelled) setProgress(result);
-      })
-      .catch((loadError) => {
-        if (!cancelled) {
-          setError(
-            loadError instanceof Error
-              ? loadError.message
-              : "Could not load your study progress.",
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const taskPercent = progress
-    ? percent(progress.completed_tasks, progress.completed_tasks + progress.pending_tasks)
-    : 0;
-  const revisionPercent = progress
-    ? percent(progress.revision_completed, progress.revision_total)
-    : 0;
-  const flashcardPercent = progress
-    ? percent(progress.flashcard_known, progress.flashcard_total)
-    : 0;
-  const timePercent = progress
-    ? percent(progress.completed_minutes, progress.planned_minutes)
-    : 0;
-
-  const metrics = progress
-    ? [
-        {
-          label: "Study plans",
-          value: progress.plan_count,
-          note: `${progress.active_plan_count} active · ${progress.completed_plans} completed`,
-          icon: CalendarDays,
-        },
-        {
-          label: "Tasks",
-          value: progress.completed_tasks,
-          note: `${progress.pending_tasks} pending`,
-          icon: CheckCircle2,
-        },
-        {
-          label: "Study time",
-          value: formatMinutes(progress.completed_minutes),
-          note: `of ${formatMinutes(progress.planned_minutes)} planned`,
-          icon: Clock3,
-        },
-        {
-          label: "Quiz average",
-          value: `${progress.quiz_average}%`,
-          note: `${progress.quiz_attempts} attempt(s)`,
-          icon: ListChecks,
-        },
-        {
-          label: "Notes",
-          value: progress.notes_count,
-          note: "editable and exportable",
-          icon: NotebookPen,
-        },
-        {
-          label: "Mind maps",
-          value: progress.mind_map_count,
-          note: "interactive and saved",
-          icon: Brain,
-        },
-        {
-          label: "Schedules",
-          value: progress.schedule_count,
-          note: "timed study sessions",
-          icon: RefreshCw,
-        },
-        {
-          label: "Syllabus",
-          value: progress.unit_count,
-          note: `${progress.syllabus_count} file(s) · ${progress.topic_count} topics`,
-          icon: BookOpenCheck,
-        },
-      ]
-    : [];
-
-  const maxWeekly = progress
-    ? Math.max(1, ...Object.values(progress.weekly_minutes))
-    : 1;
-
-  return (
-    <RequireAuth>
-      <DashboardShell
-        title="Progress Tracker"
-        description="A single view of plan completion, study time, revision coverage, flashcard recall and quiz scores. Everything is calculated from your saved STUDY records."
-      >
-        {error ? (
-          <StudyError message={error} />
-        ) : loading ? (
-          <StudyLoading label="Calculating your progress…" />
-        ) : !progress ? (
-          <StudyEmpty
-            title="No progress recorded yet"
-            description="Create a study plan, review flashcards or take a quiz, then return here."
-          />
-        ) : (
-          <div className="space-y-4">
-            <section className="grid gap-4 rounded-lg border border-border bg-card p-5 sm:grid-cols-2 lg:grid-cols-4">
-              {[
-                { value: taskPercent, label: "Tasks" },
-                { value: timePercent, label: "Study time" },
-                { value: revisionPercent, label: "Revision" },
-                { value: flashcardPercent, label: "Recall" },
-              ].map((ring) => (
-                <div
-                  key={ring.label}
-                  className="flex flex-col items-center gap-2 rounded-lg bg-muted/40 p-4"
-                >
-                  <Ring value={ring.value} label={ring.label} />
-                  <p className="text-[11px] leading-5 text-muted-foreground">
-                    {ring.label === "Tasks" &&
-                      `${progress.completed_tasks}/${progress.completed_tasks + progress.pending_tasks} tasks completed`}
-                    {ring.label === "Study time" &&
-                      `${formatMinutes(progress.completed_minutes)} of ${formatMinutes(progress.planned_minutes)}`}
-                    {ring.label === "Revision" &&
-                      `${progress.revision_completed}/${progress.revision_total} revision items`}
-                    {ring.label === "Recall" &&
-                      `${progress.flashcard_known}/${progress.flashcard_total} cards known`}
-                  </p>
-                </div>
-              ))}
-            </section>
-
-            <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              {metrics.map((metric, index) => (
-                <motion.div
-                  key={metric.label}
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: index * 0.04 }}
-                  className="rounded-lg border border-border bg-card p-4"
-                >
-                  <div className="flex items-start justify-between">
-                    <span className="grid h-9 w-9 place-items-center rounded-lg bg-muted text-foreground">
-                      <metric.icon className="h-4 w-4" />
-                    </span>
-                    <span className="text-xl font-semibold tracking-[-0.04em] text-foreground">
-                      {metric.value}
-                    </span>
-                  </div>
-                  <p className="mt-3 text-[11px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
-                    {metric.label}
-                  </p>
-                  <p className="mt-1 text-[11px] text-muted-foreground">{metric.note}</p>
-                </motion.div>
-              ))}
-            </section>
-
-            <div className="grid gap-4 lg:grid-cols-[1.1fr_.9fr]">
-              <section className="min-w-0 rounded-lg border border-border bg-card p-5">
-                <div className="flex items-center justify-between">
-                  <h2 className="type-card-title text-foreground">This week</h2>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-foreground">
-                    <TrendingUp className="h-3.5 w-3.5" />
-                    planned minutes
-                  </span>
-                </div>
-                <div className="mt-4 grid grid-cols-7 gap-2">
-                  {Object.entries(progress.weekly_minutes).map(([day, minutes]) => {
-                    const height = Math.max(6, Math.round((minutes / maxWeekly) * 96));
-                    return (
-                      <div key={day} className="flex flex-col items-center gap-2">
-                        <span className="text-[10px] font-semibold text-muted-foreground">
-                          {minutes ? `${minutes}m` : ""}
-                        </span>
-                        <div className="flex h-24 w-full items-end rounded-lg bg-muted p-1">
-                          <div
-                            className="w-full rounded-md bg-foreground transition-all"
-                            style={{ height }}
-                            title={`${minutes} minutes planned`}
-                          />
-                        </div>
-                        <span className="text-[10px] font-semibold text-muted-foreground">
-                          {new Date(`${day}T00:00:00`).toLocaleDateString("en-IN", {
-                            weekday: "short",
-                          })}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-
-              <section className="min-w-0 rounded-lg border border-border bg-card p-5">
-                <div className="flex items-center justify-between">
-                  <h2 className="type-card-title text-foreground">Today</h2>
-                  <Link
-                    href="/study/planner"
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-foreground hover:underline"
-                  >
-                    Open planner <ArrowRight className="h-3 w-3" />
-                  </Link>
-                </div>
-                <p className="mt-1 text-[11px] text-muted-foreground">
-                  {formatStudyDate(new Date().toISOString().slice(0, 10))}
-                </p>
-                {progress.today_tasks.length ? (
-                  <ul className="mt-3 space-y-2">
-                    {progress.today_tasks.map((task) => (
-                      <li
-                        key={task.id}
-                        className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="w-full truncate text-xs font-semibold text-foreground">
-                            {task.topic_title}
-                          </p>
-                          <p className="text-[10px] text-muted-foreground">
-                            Unit {task.unit_number} · {task.kind}
-                          </p>
-                        </div>
-                        <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-foreground">
-                          {formatMinutes(task.target_minutes)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="mt-3 rounded-lg border border-dashed border-border bg-muted/40 px-4 py-8 text-center text-xs text-muted-foreground">
-                    Nothing due today. Plan a session or review a deck.
-                  </p>
-                )}
-              </section>
-            </div>
-
-            <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {[
-                { href: "/study/planner", label: "Plan study", icon: CalendarDays },
-                { href: "/study/revision", label: "Revision planner", icon: RefreshCw },
-                { href: "/study/flashcards", label: "Review cards", icon: Layers },
-                { href: "/study/quizzes", label: "Practice quiz", icon: ListChecks },
-              ].map((link) => (
-                <Link
-                  key={link.href}
-                  href={link.href}
-                  className="flex items-center gap-2 rounded-lg border border-border bg-card px-4 py-3 text-xs font-medium text-muted-foreground transition hover:border-foreground/25 hover:bg-muted"
-                >
-                  <link.icon className="h-4 w-4 text-foreground" />
-                  {link.label}
-                </Link>
-              ))}
-            </section>
-          </div>
-        )}
-      </DashboardShell>
-    </RequireAuth>
-  );
+    <div className="ml-10 flex justify-between gap-2 py-2 text-[10px] text-slate-600 sm:text-xs">
+      {bars.filter((_, index) => bars.length <= 7 || index % Math.ceil(bars.length / 6) === 0 || index === bars.length - 1).map((item) => <span key={item.date}>{item.short}</span>)}
+    </div>
+  </figure>;
 }

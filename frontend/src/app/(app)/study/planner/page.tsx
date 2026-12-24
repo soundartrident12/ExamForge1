@@ -1,675 +1,334 @@
-"use client";
+﻿"use client";
 
-import {
-  CalendarDays,
-  Check,
-  Circle,
-  Clock3,
-  Download,
-  FileText,
-  Loader2,
-  Save,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
-import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { Bookmark, CalendarDays, Check, ChevronLeft, ChevronRight, Clock3, Coffee, Download, Ellipsis, Play, Plus, Square, Trash2 } from "lucide-react";
+import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { DashboardShell } from "@/components/DashboardShell";
-import { RequireAuth } from "@/components/RequireAuth";
-import { useToast } from "@/components/ToastProvider";
-import {
-  StudyDocumentSelect,
-  StudyEmpty,
-  StudyError,
-  StudyField,
-  StudyLoading,
-  UnitScopePicker,
-  emptyScope,
-  formatMinutes,
-  formatStudyDate,
-  studyButtonClass,
-  studyInputClass,
-  studySecondaryButtonClass,
-  useStudyDate,
-  useStudyDocuments,
-} from "@/components/StudyUi";
-import {
-  deleteStudyPlan,
-  downloadStudyPlanFile,
-  generateStudyPlan,
-  getStudyPlan,
-  getStudyPlans,
-  updateStudyPlan,
-  updateStudyTask,
-} from "@/lib/api";
+import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
+import { StudyTimetablePanel } from "@/components/StudyTimetablePanel";
+import { TimeBudgetPanel } from "@/components/TimeBudgetPanel";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
+import { formatMinutes, StudyError, StudyLoading, useStudyDate, useStudyDocumentsContext } from "@/components/StudyUi";
+import { cardClass, fieldClass, primaryClass, secondaryClass, serifClass } from "@/components/learning/shared";
+import { useStudySelection } from "@/context/StudySelectionContext";
+import { addDays, clockLabel, clockMinutes, dailyTimeline, monthDates, parseDay, shiftMonth, weekDates } from "@/lib/studyCalendar";
+import { deleteStudyPlan, downloadStudyPlanFile, generateStudyPlan, getStudyPlan, getStudyPlans, updateStudyPlan, updateStudyTask } from "@/lib/api";
 import type { StudyPlan, StudyPlanSummary, StudyPlanTask } from "@/lib/types";
 
-interface TaskEdit {
-  date: string;
-  notes: string;
-}
+type Drawer = "new" | "saved" | "edit" | "settings" | "schedules" | "allocations" | null;
+type TaskPatch = Parameters<typeof updateStudyTask>[2];
+const monthTitle = (date: string) => parseDay(date).toLocaleDateString("en", { month: "long", year: "numeric" });
+const longDay = (date: string) => parseDay(date).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+const shortDay = (date: string) => parseDay(date).toLocaleDateString("en", { day: "numeric", month: "short", year: "numeric" });
+const iconButton = secondaryClass + " !px-2.5";
 
 export default function StudyPlannerPage() {
-  const { documents, loading: documentsLoading, error: documentsError } =
-    useStudyDocuments();
-  const { pushToast } = useToast();
-
-  const [plans, setPlans] = useState<StudyPlanSummary[]>([]);
-  const [plansLoading, setPlansLoading] = useState(true);
-  const [plansError, setPlansError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<StudyPlan | null>(null);
-  const [selectedLoading, setSelectedLoading] = useState(false);
-  const [savingPlan, setSavingPlan] = useState(false);
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
-  const [generating, setGenerating] = useState(false);
-
-  const [documentId, setDocumentId] = useState("");
-  const [title, setTitle] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
   const today = useStudyDate();
-  const defaultEndDate = useStudyDate(4);
-  const effectiveStartDate = startDate || today;
-  const effectiveEndDate = endDate || defaultEndDate;
-  const [dailyHours, setDailyHours] = useState(2);
-  const [scope, setScope] = useState(emptyScope());
-  const [rename, setRename] = useState("");
-  const [status, setStatus] = useState<StudyPlan["status"]>("active");
-  const [taskEdits, setTaskEdits] = useState<Record<string, TaskEdit>>({});
-
-  const activeDocumentId = documentId || documents[0]?.document_id || "";
-  const selectedDocument =
-    documents.find((item) => item.document_id === activeDocumentId) ?? null;
-  const defaultTitle = selectedDocument
-    ? `${selectedDocument.subject_name || "My subject"} study plan`
-    : "";
+  const selection = useStudySelection();
+  const { documents } = useStudyDocumentsContext();
+  const [plans, setPlans] = useState<StudyPlanSummary[]>([]);
+  const [plan, setPlan] = useState<StudyPlan | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [drawer, setDrawer] = useState<Drawer>(null);
+  const [deleteTarget, setDeleteTarget] = useState<StudyPlanSummary | null>(null);
+  const [chosenDay, setChosenDay] = useState("");
+  const [editing, setEditing] = useState<{ task: StudyPlanTask; start: number } | null>(null);
+  const initialRequest = useRef<Promise<StudyPlanSummary[]> | null>(null);
+  const selectedDate = chosenDay || today;
+  const activeSyllabus = documents.find((doc) => doc.document_id === selection.documentId);
+  const exam = activeSyllabus?.exam_date?.match(/^\d{4}-\d{2}-\d{2}$/)?.[0];
 
   useEffect(() => {
-    let cancelled = false;
-    void getStudyPlans(100)
-      .then((rows) => {
-        if (cancelled) return;
-        setPlans(rows);
-        const deepLink =
-          typeof window === "undefined"
-            ? null
-            : new URLSearchParams(window.location.search).get("plan");
-        if (deepLink) {
-          void openPlan(deepLink, false);
-        }
-      })
-      .catch((loadError) => {
-        if (!cancelled) {
-          setPlansError(
-            loadError instanceof Error ? loadError.message : "Could not load saved plans.",
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setPlansLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // openPlan is stable enough for this one-time deep-link read.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let active = true;
+    const params = new URLSearchParams(window.location.search);
+    const archive = params.get("archive");
+    initialRequest.current ??= getStudyPlans(100);
+    void initialRequest.current.then(async (items) => {
+      if (!active) return;
+      setPlans(items);
+      if (archive === "schedules" || archive === "allocations") setDrawer(archive);
+      const id = params.get("plan") || items.find((item) => item.status === "active")?.id || items[0]?.id;
+      if (!id) return;
+      const opened = await getStudyPlan(id);
+      if (!active) return;
+      setPlan(opened);
+      const now = new Date();
+      const date = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+      if (date < opened.start_date || date > opened.end_date) setChosenDay(opened.start_date);
+    }).catch((err: Error) => { if (active) setError(err.message); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, []);
 
-  function applySelected(plan: StudyPlan) {
-    setSelected(plan);
-    setRename(plan.title);
-    setStatus(plan.status);
-    setTaskEdits(
-      Object.fromEntries(
-        plan.tasks.map((task) => [
-          task.id,
-          { date: task.scheduled_date, notes: task.notes || "" },
-        ]),
-      ),
-    );
+  function show(next: Drawer) {
+    setActionError("");
+    setDrawer(next);
   }
 
-  async function openPlan(planId: string, scroll = true) {
-    setSelectedLoading(true);
+  function rememberPlan(id: string | null) {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("plan", id);
+    else url.searchParams.delete("plan");
+    url.searchParams.delete("archive");
+    window.history.replaceState(null, "", url);
+  }
+  function updatePlan(next: StudyPlan) {
+    setPlan(next);
+    setPlans((items) => [next, ...items.filter((item) => item.id !== next.id)]);
+  }
+  async function run(operation: () => Promise<void>, close = false) {
+    if (busy) return;
+    setBusy(true);
+    setActionError("");
     try {
-      const plan = await getStudyPlan(planId);
-      applySelected(plan);
-      if (scroll && typeof window !== "undefined") {
-        window.requestAnimationFrame(() => {
-          document.getElementById("selected-plan")?.scrollIntoView({
-            behavior: "smooth",
-            block: "start",
-          });
-        });
-      }
-    } catch (openError) {
-      pushToast(
-        openError instanceof Error ? openError.message : "Could not open this plan.",
-        "error",
-      );
-    } finally {
-      setSelectedLoading(false);
-    }
+      await operation();
+      if (close) setDrawer(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "The change could not be saved.");
+    } finally { setBusy(false); }
   }
 
-  async function handleGenerate(event: React.FormEvent) {
+  const openPlan = (id: string) => run(async () => {
+    const next = await getStudyPlan(id);
+    setError("");
+    setPlan(next);
+    setChosenDay(today >= next.start_date && today <= next.end_date ? today : next.start_date);
+    rememberPlan(next.id);
+  }, true);
+
+  function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!activeDocumentId) {
-      pushToast("Choose a syllabus first.", "error");
-      return;
-    }
-    if (effectiveEndDate < effectiveStartDate) {
-      pushToast("The end date must be on or after the start date.", "error");
-      return;
-    }
-    setGenerating(true);
-    try {
-      const created = await generateStudyPlan({
-        document_id: activeDocumentId,
-        title: title.trim() || defaultTitle || "Study plan",
-        start_date: effectiveStartDate,
-        end_date: effectiveEndDate,
-        daily_hours: dailyHours,
-        scope,
+    const values = new FormData(event.currentTarget);
+    if (!selection.valid) return;
+    void run(async () => {
+      const next = await generateStudyPlan({
+        document_id: selection.documentId, scope: selection.scope,
+        title: String(values.get("title")).trim() || (selection.documentSubject + " study plan").slice(0, 160),
+        start_date: String(values.get("start")), end_date: String(values.get("end")),
+        daily_hours: Number(values.get("hours")), preferred_start: String(values.get("time")),
+        break_minutes: Number(values.get("break")),
       });
-      const summary: StudyPlanSummary = created;
-      setPlans((current) => [summary, ...current]);
-      applySelected(created);
-      pushToast("Study plan generated and saved.", "success");
-      window.requestAnimationFrame(() => {
-        document.getElementById("selected-plan")?.scrollIntoView({
-          behavior: "smooth",
-          block: "start",
-        });
-      });
-    } catch (generateError) {
-      pushToast(
-        generateError instanceof Error
-          ? generateError.message
-          : "Could not generate the study plan.",
-        "error",
-      );
-    } finally {
-      setGenerating(false);
-    }
+      setError("");
+      updatePlan(next);
+      setChosenDay(next.start_date);
+      rememberPlan(next.id);
+    }, true);
   }
 
-  async function handlePlanSave() {
-    if (!selected) return;
-    setSavingPlan(true);
-    try {
-      const updated = await updateStudyPlan(selected.id, {
-        title: rename.trim() || selected.title,
-        status,
-      });
-      applySelected(updated);
-      setPlans((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item)),
-      );
-      pushToast("Plan changes saved.", "success");
-    } catch (saveError) {
-      pushToast(
-        saveError instanceof Error ? saveError.message : "Could not save the plan.",
-        "error",
-      );
-    } finally {
-      setSavingPlan(false);
-    }
+  function patchTask(task: StudyPlanTask, patch: TaskPatch, close = false) {
+    if (!plan) return;
+    void run(async () => {
+      updatePlan(await updateStudyTask(plan.id, task.id, patch));
+      if (patch.scheduled_date) setChosenDay(patch.scheduled_date);
+    }, close);
   }
 
-  async function handleTaskToggle(task: StudyPlanTask) {
-    if (!selected) return;
-    setBusyTaskId(task.id);
-    try {
-      const updated = await updateStudyTask(selected.id, task.id, {
-        status: task.status === "completed" ? "pending" : "completed",
-      });
-      applySelected(updated);
-      setPlans((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item)),
-      );
-    } catch (taskError) {
-      pushToast(
-        taskError instanceof Error ? taskError.message : "Could not update the task.",
-        "error",
-      );
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleTaskSave(task: StudyPlanTask) {
-    if (!selected) return;
-    const edit = taskEdits[task.id];
-    if (!edit) return;
-    setBusyTaskId(task.id);
-    try {
-      const updated = await updateStudyTask(selected.id, task.id, {
-        scheduled_date: edit.date,
-        notes: edit.notes.trim() ? edit.notes : null,
-      });
-      applySelected(updated);
-      setPlans((current) =>
-        current.map((item) => (item.id === updated.id ? updated : item)),
-      );
-      pushToast("Task saved.", "success");
-    } catch (taskError) {
-      pushToast(
-        taskError instanceof Error ? taskError.message : "Could not save the task.",
-        "error",
-      );
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  async function handleDeletePlan() {
-    if (!selected) return;
-    if (!window.confirm(`Delete “${selected.title}”? This cannot be undone.`)) return;
-    try {
-      await deleteStudyPlan(selected.id);
-      setPlans((current) => current.filter((item) => item.id !== selected.id));
-      setSelected(null);
-      pushToast("Study plan deleted.", "success");
-    } catch (deleteError) {
-      pushToast(
-        deleteError instanceof Error ? deleteError.message : "Could not delete the plan.",
-        "error",
-      );
-    }
-  }
-
-  async function handleDownload(format: "pdf" | "docx") {
-    if (!selected) return;
-    try {
-      await downloadStudyPlanFile(selected.id, format);
-      pushToast(`Plan ${format.toUpperCase()} downloaded.`, "success");
-    } catch (downloadError) {
-      pushToast(
-        downloadError instanceof Error
-          ? downloadError.message
-          : "Could not download the plan.",
-        "error",
-      );
-    }
-  }
-
-  const groupedTasks = useMemo(() => {
-    const groups = new Map<string, StudyPlanTask[]>();
-    for (const task of selected?.tasks ?? []) {
-      const list = groups.get(task.scheduled_date) ?? [];
-      list.push(task);
-      groups.set(task.scheduled_date, list);
-    }
-    return [...groups.entries()].sort(([left], [right]) => left.localeCompare(right));
-  }, [selected]);
+  const timeline = selectedDate ? dailyTimeline(plan?.tasks || [], selectedDate, plan?.summary.preferred_start) : [];
+  const planned = timeline.reduce((sum, { task }) => sum + (task.status !== "skipped" ? task.target_minutes : 0), 0);
+  const done = timeline.reduce((sum, { task }) => sum + (task.status === "completed" ? task.target_minutes : 0), 0);
+  const taskDates = new Set(plan?.tasks.map((task) => task.scheduled_date));
+  const runningId = plan?.tasks.find((task) => task.started_at)?.id;
+  const planSyllabus = documents.find((doc) => doc.document_id === plan?.document_id)?.subject_name;
 
   return (
-    <RequireAuth>
-      <DashboardShell
-        title="AI Study Planner"
-        description="Choose a syllabus window and get a dated plan that balances study, practice and spaced revision. Every plan is saved and editable."
-      >
-        <div className="space-y-4">
-          <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
+    <DashboardShell academic title="Study Planner" actions={<>
+      <button className={secondaryClass} onClick={() => show("saved")}><Bookmark className="size-4" /> Saved Plans</button>
+      <button className={primaryClass} onClick={() => show("new")}><Plus className="size-4" /> New Plan</button>
+    </>}>
+      <StudySelectionBar />
+      {loading && <StudyLoading label="Loading your study plans..." />}
+      {error && <StudyError message={error} />}
+      {actionError && !drawer && !deleteTarget && <StudyError message={actionError} />}
+      {!loading && selectedDate && <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,2fr)_minmax(270px,1fr)]">
+        <section className="min-w-0" aria-label="Daily timetable">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <h2 className={serifClass + " text-2xl sm:text-3xl"}>{monthTitle(selectedDate)}</h2>
             <div className="flex items-center gap-2">
-              <span className="grid h-9 w-9 place-items-center rounded-lg bg-muted text-foreground">
-                <Sparkles className="h-4 w-4" />
-              </span>
-              <div>
-                <h2 className="type-card-title text-foreground">Create a study plan</h2>
-                <p className="text-xs text-muted-foreground">
-                  Priority levels reflect syllabus size and wording, not exam predictions.
-                </p>
+              <button className={iconButton} aria-label="Previous week" onClick={() => setChosenDay(addDays(selectedDate, -7))}><ChevronLeft className="size-4" /></button>
+              <button className={secondaryClass} onClick={() => setChosenDay(today)}>Today</button>
+              <button className={iconButton} aria-label="Next week" onClick={() => setChosenDay(addDays(selectedDate, 7))}><ChevronRight className="size-4" /></button>
+            </div>
+          </div>
+          <div className={cardClass + " grid grid-cols-7 overflow-hidden"} aria-label="Week">
+            {weekDates(selectedDate).map((date) => <button key={date} aria-pressed={date === selectedDate} aria-label={longDay(date)}
+              className={"min-w-0 border-r border-slate-200 px-0.5 py-2 text-center last:border-0 sm:py-3 " + (date === selectedDate ? "bg-blue-600 font-semibold text-white" : "hover:bg-blue-50")}
+              onClick={() => setChosenDay(date)}>
+              <span className="block text-[11px] sm:text-xs">{parseDay(date).toLocaleDateString("en", { weekday: "short" })}</span>
+              <span className="block text-lg font-semibold">{parseDay(date).getDate()}</span>
+              <span className={"mx-auto mt-1 block size-1 rounded-full " + (taskDates.has(date) ? date === selectedDate ? "bg-white" : "bg-blue-500" : "bg-transparent")} />
+            </button>)}
+          </div>
+          <div className="mb-4 mt-6 flex flex-wrap items-center justify-between gap-2">
+            <h2 className={serifClass + " text-xl sm:text-2xl"}>{longDay(selectedDate)}</h2>
+            {plan && <button className={iconButton} onClick={() => show("settings")} aria-label="Plan settings and export"><Ellipsis className="size-5" /></button>}
+          </div>
+          {plan && <p className="mb-3 text-sm text-slate-600">{plan.title}{planSyllabus && " · " + planSyllabus}</p>}
+          {!timeline.length && <div className={cardClass + " flex flex-col items-start gap-3 p-5"}>
+            <CalendarDays className="size-5 text-blue-600" />
+            <p className="font-semibold">{plan ? "No sessions on this date" : "No study plan yet"}</p>
+            <p className="text-sm text-slate-600">{plan ? "Choose a date marked with a dot to see its sessions." : "Create a plan from your selected study material or open a saved plan."}</p>
+            {!plan && <button className={primaryClass} onClick={() => show("new")}>New Plan</button>}
+          </div>}
+          <ol className="space-y-3">
+            {timeline.map(({ task, start, gap, previousEnd }, index) => <Fragment key={task.id}>
+              {index > 0 && gap > 0 && <li className="grid grid-cols-[3rem_minmax(0,1fr)] items-center gap-3 sm:grid-cols-[4rem_minmax(0,1fr)]">
+                <time className="text-sm font-semibold tabular-nums">{clockLabel(previousEnd)}</time>
+                <div className={cardClass + " flex items-center gap-2 border-l-4 px-4 py-3 text-sm"} style={{ borderLeftColor: "#fbbf24" }}>
+                  <Coffee className="size-4 text-amber-700" /> {gap <= (plan?.summary.break_minutes || 10) ? "Short break" : "Open time"} <span className="ml-auto text-slate-600">{gap} min</span>
+                </div>
+              </li>}
+              <li className="grid grid-cols-[3rem_minmax(0,1fr)] items-center gap-3 sm:grid-cols-[4rem_minmax(0,1fr)]">
+                <time className="text-sm font-semibold tabular-nums">{clockLabel(start)}</time>
+                <div className={cardClass + " flex flex-wrap items-center justify-between gap-3 border-l-4 px-3 py-3 sm:px-4"}
+                  style={{ borderLeftColor: task.status === "completed" ? "#16a34a" : task.kind === "revision" ? "#8b5cf6" : "#2563eb" }}>
+                  <div className="min-w-0">
+                    <h3 className="break-words font-semibold">{task.subtopic_title || task.topic_title}</h3>
+                    <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-600"><Clock3 className="size-3.5" />{task.target_minutes} min · <span className="capitalize">{task.kind}</span>{task.started_at && " · Running"}</p>
+                    {task.notes && <p className="mt-1 max-w-sm break-words text-xs text-slate-600">{task.notes}</p>}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {task.status === "completed" ? <span className="inline-flex items-center gap-1 rounded-md bg-green-100 px-2 py-1 text-xs font-semibold text-green-800"><Check className="size-3.5" /> Completed</span>
+                      : task.status === "skipped" ? <span className="text-xs text-slate-600">Skipped</span>
+                      : task.started_at ? <>
+                          <button className={primaryClass} disabled={busy} onClick={() => patchTask(task, { status: "completed" })}><Check className="size-4" /> Finish</button>
+                          <button className={iconButton} disabled={busy} aria-label="Stop timer without completing" onClick={() => patchTask(task, { status: "pending" })}><Square className="size-4" /></button>
+                        </> : <button className={primaryClass} disabled={busy || !!runningId} onClick={() => patchTask(task, { start_session: true })}><Play className="size-4" /> Start</button>}
+                    <button className={iconButton} aria-label={"Edit " + (task.subtopic_title || task.topic_title)} onClick={() => { setEditing({ task, start }); show("edit"); }}><Ellipsis className="size-4" /></button>
+                  </div>
+                </div>
+              </li>
+            </Fragment>)}
+          </ol>
+        </section>
+        <aside className="grid gap-4 sm:grid-cols-2 xl:grid-cols-1">
+          <section className={cardClass + " p-4"} aria-label="Monthly calendar">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="font-semibold">{monthTitle(selectedDate)}</h2>
+              <div className="flex gap-1">
+                <button className={iconButton} aria-label="Previous month" onClick={() => setChosenDay(shiftMonth(selectedDate, -1))}><ChevronLeft className="size-4" /></button>
+                <button className={iconButton} aria-label="Next month" onClick={() => setChosenDay(shiftMonth(selectedDate, 1))}><ChevronRight className="size-4" /></button>
               </div>
             </div>
-            {documentsError ? (
-              <div className="mt-4">
-                <StudyError message={documentsError} />
-              </div>
-            ) : documentsLoading ? (
-              <div className="mt-4">
-                <StudyLoading label="Loading your syllabus files…" />
-              </div>
-            ) : (
-              <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <StudyDocumentSelect
-                  documents={documents}
-                  value={activeDocumentId}
-                  onChange={(id) => {
-                    setDocumentId(id);
-                    setScope(emptyScope());
-                  }}
-                />
-                <StudyField label="Plan title">
-                  <input
-                    className={studyInputClass}
-                    value={title}
-                    onChange={(event) => setTitle(event.target.value)}
-                    placeholder={defaultTitle || "e.g. Four-week revision plan"}
-                    maxLength={160}
-                  />
-                </StudyField>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <StudyField label="Start date">
-                    <input
-                      type="date"
-                      className={studyInputClass}
-                      value={effectiveStartDate}
-                      onChange={(event) => setStartDate(event.target.value)}
-                    />
-                  </StudyField>
-                  <StudyField label="End date">
-                    <input
-                      type="date"
-                      className={studyInputClass}
-                      value={effectiveEndDate}
-                      onChange={(event) => setEndDate(event.target.value)}
-                    />
-                  </StudyField>
-                </div>
-                <StudyField
-                  label="Study hours per day"
-                  hint="Between 0.5 and 16 hours. Tasks are capped at 45-minute focus blocks."
-                >
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={16}
-                    step={0.5}
-                    className={studyInputClass}
-                    value={dailyHours}
-                    onChange={(event) => setDailyHours(Number(event.target.value))}
-                  />
-                </StudyField>
-                <div className="lg:col-span-2">
-                  <UnitScopePicker
-                    document={selectedDocument}
-                    value={scope}
-                    onChange={setScope}
-                  />
-                </div>
-                <div className="lg:col-span-2">
-                  <button type="submit" className={studyButtonClass} disabled={generating}>
-                    {generating ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <CalendarDays className="h-4 w-4" />
-                    )}
-                    {generating ? "Building your plan…" : "Generate and save plan"}
-                  </button>
-                </div>
-              </form>
-            )}
-          </section>
-
-          <section className="rounded-lg border border-border bg-card p-5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="type-card-title text-foreground">Saved plans</h2>
-              <span className="rounded-full bg-muted px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
-                {plans.length}
-              </span>
+            <div className="grid grid-cols-7 text-center">
+              {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day) => <span key={day} className="py-1 text-xs text-slate-600">{day}</span>)}
+              {monthDates(selectedDate).map((date) => <button key={date} type="button" aria-label={longDay(date)} aria-pressed={date === selectedDate}
+                className={"relative min-h-9 rounded-md text-sm " + (date === selectedDate ? "bg-blue-600 font-semibold text-white" : date.slice(0, 7) === selectedDate.slice(0, 7) ? "hover:bg-blue-50" : "text-slate-400 hover:bg-blue-50")}
+                onClick={() => setChosenDay(date)}>
+                {parseDay(date).getDate()}
+                {taskDates.has(date) && <span className={"absolute bottom-0.5 left-1/2 size-1 -translate-x-1/2 rounded-full " + (date === selectedDate ? "bg-white" : "bg-blue-500")} />}
+              </button>)}
             </div>
-            {plansError ? (
-              <div className="mt-3">
-                <StudyError message={plansError} />
-              </div>
-            ) : plansLoading ? (
-              <StudyLoading label="Loading saved plans…" />
-            ) : plans.length === 0 ? (
-              <div className="mt-3">
-                <StudyEmpty
-                  title="No study plans yet"
-                  description="Generate your first plan above. It will appear here so you can reopen it at any time."
-                />
-              </div>
-            ) : (
-              <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
-                {plans.map((plan) => (
-                  <button
-                    key={plan.id}
-                    type="button"
-                    onClick={() => void openPlan(plan.id)}
-                    className={`min-w-[210px] rounded-lg border p-3 text-left transition ${
-                      selected?.id === plan.id
-                        ? "border-foreground bg-muted"
-                        : "border-border bg-muted/40 hover:border-foreground/25"
-                    }`}
-                  >
-                    <span className="block truncate text-sm font-semibold text-foreground">
-                      {plan.title}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-muted-foreground">
-                      {formatStudyDate(plan.start_date)} → {formatStudyDate(plan.end_date)}
-                    </span>
-                    <span className="mt-2 block text-[11px] font-semibold text-foreground">
-                      {plan.completed_count}/{plan.task_count} tasks · {plan.status}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
           </section>
+          <section className={cardClass + " p-4"}>
+            <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">Daily goal</h2><p className="text-sm">{done} of {planned} min</p></div>
+            <progress className="study-goal-track my-3 block h-2.5 w-full" aria-label="Daily study goal" value={done} max={planned || 1} />
+            <p className="text-xs text-slate-600">{formatMinutes(Math.max(0, planned - done))} remaining</p>
+          </section>
+        </aside>
+      </div>}
 
-          {selectedLoading ? (
-            <StudyLoading label="Opening plan…" />
-          ) : selected ? (
-            <section
-              id="selected-plan"
-              className="scroll-mt-24 rounded-lg border border-border bg-card p-5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-end gap-2">
-                    <div className="min-w-[220px] flex-1">
-                      <StudyField label="Plan title">
-                        <input
-                          className={studyInputClass}
-                          value={rename}
-                          onChange={(event) => setRename(event.target.value)}
-                          maxLength={160}
-                        />
-                      </StudyField>
-                    </div>
-                    <div className="w-36">
-                      <StudyField label="Status">
-                        <select
-                          className={studyInputClass}
-                          value={status}
-                          onChange={(event) =>
-                            setStatus(event.target.value as StudyPlan["status"])
-                          }
-                        >
-                          <option value="active">Active</option>
-                          <option value="completed">Completed</option>
-                          <option value="archived">Archived</option>
-                        </select>
-                      </StudyField>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handlePlanSave()}
-                      className={studyButtonClass}
-                      disabled={savingPlan}
-                    >
-                      {savingPlan ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Save className="h-4 w-4" />
-                      )}
-                      Save
+      <Sheet open={!!drawer} onOpenChange={(open) => { if (!open && !busy) show(null); }}>
+        <SheetContent side="right" className={"w-full max-w-none overflow-y-auto bg-white text-[#28384B] sm:max-w-lg " + ((drawer === "schedules" || drawer === "allocations") ? "sm:max-w-3xl" : "")}>
+          <header className="px-5 pt-6 pr-12">
+            <SheetTitle className="text-xl text-[#28384B]">{({ new: "New study plan", saved: "Saved plans", edit: "Edit session", settings: "Plan settings", schedules: "Saved timetables", allocations: "Saved time budgets" })[drawer || "saved"]}</SheetTitle>
+            <SheetDescription className="mt-1">{drawer === "new" ? selection.valid ? selection.documentSubject + " / " + selection.summary : "Choose study material on the page before generating." : "Study Planner"}</SheetDescription>
+          </header>
+          <div className="space-y-4 px-5 pb-6">
+            {actionError && <StudyError message={actionError} />}
+            {drawer === "new" && <NewPlanForm key={selection.documentId} today={today} exam={exam} busy={busy} valid={selection.valid} onSubmit={generate} />}
+            {drawer === "saved" && <>
+              <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
+                {!plans.length && <p className="p-4 text-sm text-slate-600">No saved study plans.</p>}
+                {plans.map((item) => {
+                  const subject = documents.find((doc) => doc.document_id === item.document_id)?.subject_name || "Syllabus";
+                  return <div key={item.id} className="flex items-center gap-2 p-3">
+                    <button className="min-w-0 flex-1 rounded text-left hover:text-blue-700" disabled={busy} onClick={() => void openPlan(item.id)}>
+                      <span className="block break-words font-semibold">{item.title}</span>
+                      <span className="mt-1 block text-xs text-slate-600">{subject} · {shortDay(item.start_date)} – {shortDay(item.end_date)}</span>
+                      <span className="text-xs text-blue-700">{item.task_count ? Math.round(item.completed_count / item.task_count * 100) : 0}% complete</span>
                     </button>
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {formatStudyDate(selected.start_date)} →{" "}
-                    {formatStudyDate(selected.end_date)} · {selected.daily_hours}h/day ·{" "}
-                    {selected.completed_count}/{selected.task_count} tasks complete ·{" "}
-                    {formatMinutes(selected.completed_minutes)} of{" "}
-                    {formatMinutes(selected.planned_minutes)}
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    className={studySecondaryButtonClass}
-                    onClick={() => void handleDownload("pdf")}
-                  >
-                    <Download className="h-4 w-4" /> PDF
-                  </button>
-                  <button
-                    type="button"
-                    className={studySecondaryButtonClass}
-                    onClick={() => void handleDownload("docx")}
-                  >
-                    <FileText className="h-4 w-4" /> Word
-                  </button>
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
-                    onClick={() => void handleDeletePlan()}
-                  >
-                    <Trash2 className="h-4 w-4" /> Delete
-                  </button>
-                </div>
+                    <button aria-label={"Delete " + item.title} className={iconButton + " text-red-700"} onClick={() => setDeleteTarget(item)}><Trash2 className="size-4" /></button>
+                  </div>;
+                })}
               </div>
-
-              {selected.summary?.disclaimer ? (
-                <p className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
-                  {selected.summary.disclaimer}
-                </p>
-              ) : null}
-
-              <div className="mt-4 space-y-4">
-                {groupedTasks.map(([date, tasks]) => (
-                  <div key={date}>
-                    <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.1em] text-muted-foreground">
-                      <CalendarDays className="h-3.5 w-3.5 text-foreground" />
-                      {formatStudyDate(date)}
-                      <span className="rounded-full bg-muted px-2 py-0.5 text-[10px]">
-                        {formatMinutes(tasks.reduce((sum, task) => sum + task.target_minutes, 0))}
-                      </span>
-                    </h3>
-                    <ul className="mt-2 space-y-2">
-                      {tasks.map((task) => {
-                        const edit = taskEdits[task.id] ?? {
-                          date: task.scheduled_date,
-                          notes: task.notes || "",
-                        };
-                        return (
-                          <li
-                            key={task.id}
-                            className={`rounded-lg border p-3 transition ${
-                              task.status === "completed"
-                                ? "border-border bg-muted/40"
-                                : "border-border bg-card"
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-start gap-3">
-                              <button
-                                type="button"
-                                onClick={() => void handleTaskToggle(task)}
-                                disabled={busyTaskId === task.id}
-                                className="mt-0.5 text-foreground disabled:opacity-50"
-                                aria-label={
-                                  task.status === "completed"
-                                    ? "Mark task pending"
-                                    : "Mark task complete"
-                                }
-                              >
-                                {task.status === "completed" ? (
-                                  <Check className="h-5 w-5 rounded-full bg-foreground p-0.5 text-background" />
-                                ) : (
-                                  <Circle className="h-5 w-5" />
-                                )}
-                              </button>
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`text-sm font-semibold ${
-                                    task.status === "completed"
-                                      ? "text-muted-foreground line-through"
-                                      : "text-foreground"
-                                  }`}
-                                >
-                                  {task.topic_title}
-                                  {task.subtopic_title ? ` → ${task.subtopic_title}` : ""}
-                                </p>
-                                <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                  Unit {task.unit_number} · {task.kind} · {task.priority} priority ·{" "}
-                                  {formatMinutes(task.target_minutes)}
-                                </p>
-                                {task.explanation ? (
-                                  <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
-                                    {task.explanation}
-                                  </p>
-                                ) : null}
-                              </div>
-                            </div>
-                            <div className="mt-3 flex flex-wrap items-end gap-2 border-t border-border pt-2">
-                              <label className="text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
-                                Date
-                                <input
-                                  type="date"
-                                  className="mt-1 block rounded-md border border-input bg-background px-2 py-1.5 text-xs font-medium text-foreground"
-                                  value={edit.date}
-                                  min={selected.start_date}
-                                  max={selected.end_date}
-                                  onChange={(event) =>
-                                    setTaskEdits((current) => ({
-                                      ...current,
-                                      [task.id]: { ...edit, date: event.target.value },
-                                    }))
-                                  }
-                                />
-                              </label>
-                              <label className="min-w-[180px] flex-1 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
-                                Notes
-                                <input
-                                  className="mt-1 block w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs font-medium text-foreground"
-                                  value={edit.notes}
-                                  maxLength={1000}
-                                  placeholder="Optional note"
-                                  onChange={(event) =>
-                                    setTaskEdits((current) => ({
-                                      ...current,
-                                      [task.id]: { ...edit, notes: event.target.value },
-                                    }))
-                                  }
-                                />
-                              </label>
-                              <button
-                                type="button"
-                                className={studySecondaryButtonClass}
-                                onClick={() => void handleTaskSave(task)}
-                                disabled={busyTaskId === task.id}
-                              >
-                                {busyTaskId === task.id ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Save className="h-3.5 w-3.5" />
-                                )}
-                                Save task
-                              </button>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ))}
+              <div className="flex flex-wrap gap-2"><button className={secondaryClass} onClick={() => show("allocations")}>Saved time budgets</button><button className={secondaryClass} onClick={() => show("schedules")}>Saved timetables</button></div>
+            </>}
+            {drawer === "schedules" && <><button className={secondaryClass} onClick={() => show("saved")}>Back to saved plans</button><StudyTimetablePanel /></>}
+            {drawer === "allocations" && <><button className={secondaryClass} onClick={() => show("saved")}>Back to saved plans</button><TimeBudgetPanel /></>}
+            {drawer === "edit" && editing && plan && <form className="grid gap-4" onSubmit={(event) => {
+              event.preventDefault();
+              const values = new FormData(event.currentTarget);
+              const date = String(values.get("date"));
+              const start = clockMinutes(String(values.get("time")));
+              const minutes = Number(values.get("minutes"));
+              patchTask(editing.task, {
+                ...(date !== editing.task.scheduled_date || start !== editing.start || minutes !== editing.task.target_minutes
+                  ? { scheduled_date: date, start_minute: start, target_minutes: minutes } : {}),
+                notes: String(values.get("notes")).trim() || null,
+              }, true);
+            }}>
+              <p className="font-semibold">{editing.task.subtopic_title || editing.task.topic_title}</p>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="text-sm">Date<input className={fieldClass} type="date" name="date" defaultValue={editing.task.scheduled_date} min={plan.start_date} max={plan.end_date} required /></label>
+                <label className="text-sm">Start time<input className={fieldClass} type="time" name="time" defaultValue={clockLabel(editing.start)} required /></label>
+                <label className="text-sm">Duration in minutes<input className={fieldClass} type="number" name="minutes" min="1" max="600" defaultValue={editing.task.target_minutes} required /></label>
               </div>
-
-              <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
-                <Clock3 className="h-3.5 w-3.5 text-foreground" />
-                Need a different view?{" "}
-                <Link href="/study/schedule" className="font-semibold text-foreground underline">
-                  Turn this plan into a timed schedule
-                </Link>
-                .
+              <label className="text-sm">Notes <textarea className={fieldClass} name="notes" rows={4} maxLength={1000} defaultValue={editing.task.notes || ""} /></label>
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" className={primaryClass} disabled={busy}>Save changes</button>
+                <button type="button" className={secondaryClass} disabled={busy} onClick={() => patchTask(editing.task, { status: editing.task.status === "completed" ? "pending" : "completed" }, true)}>{editing.task.status === "completed" ? "Reopen session" : "Mark complete"}</button>
               </div>
-            </section>
-          ) : null}
-        </div>
-      </DashboardShell>
-    </RequireAuth>
+            </form>}
+            {drawer === "settings" && plan && <>
+              <form className="grid gap-3" onSubmit={(event) => {
+                event.preventDefault();
+                const form = new FormData(event.currentTarget);
+                void run(async () => updatePlan(await updateStudyPlan(plan.id, { title: String(form.get("title")), status: form.get("status") as StudyPlan["status"] })), true);
+              }}>
+                <label className="text-sm">Plan title<input name="title" className={fieldClass} defaultValue={plan.title} required maxLength={160} /></label>
+                <label className="text-sm">Status<select name="status" className={fieldClass} defaultValue={plan.status}><option value="active">Active</option><option value="completed">Completed</option><option value="archived">Archived</option></select></label>
+                <button className={primaryClass} disabled={busy}>Save plan</button>
+              </form>
+              <div className="flex gap-2">{(["pdf", "docx"] as const).map((format) => <button key={format} className={secondaryClass} disabled={busy} onClick={() => void run(() => downloadStudyPlanFile(plan.id, format))}><Download className="size-4" /> {format === "pdf" ? "PDF" : "Word"}</button>)}</div>
+            </>}
+          </div>
+        </SheetContent>
+      </Sheet>
+      <DeleteConfirmDialog open={!!deleteTarget} title="Delete study plan?" itemName={deleteTarget?.title || ""} deleting={busy} error={actionError}
+        onCancel={() => { setDeleteTarget(null); setActionError(""); }} onConfirm={() => {
+          if (!deleteTarget) return;
+          void run(async () => {
+            await deleteStudyPlan(deleteTarget.id);
+            setPlans((items) => items.filter((item) => item.id !== deleteTarget.id));
+            if (deleteTarget.id === plan?.id) { setPlan(null); rememberPlan(null); }
+            setDeleteTarget(null);
+          });
+        }} />
+    </DashboardShell>
   );
+}
+
+function NewPlanForm({ today, exam, valid, busy, onSubmit }: { today: string; exam?: string; valid: boolean; busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+  const initialEnd = today ? addDays(today, 6) : "";
+  const [start, setStart] = useState(today);
+  const [end, setEnd] = useState(exam && exam < initialEnd ? exam : initialEnd);
+  const [hours, setHours] = useState(2);
+  const days = start && end && end >= start ? Math.round((parseDay(end).getTime() - parseDay(start).getTime()) / 86_400_000) + 1 : 0;
+  return <form className="grid gap-4" onSubmit={onSubmit}>
+    <label className="text-sm">Plan title (optional)<input name="title" className={fieldClass} placeholder="Study plan" maxLength={160} /></label>
+    <div className="grid grid-cols-2 gap-3">
+      <label className="text-sm">Start date<input name="start" className={fieldClass} type="date" value={start} max={exam} onChange={(event) => setStart(event.target.value)} required /></label>
+      <label className="text-sm">End or exam date<input name="end" className={fieldClass} type="date" value={end} min={start} max={exam} onChange={(event) => setEnd(event.target.value)} required /></label>
+    </div>
+    <label className="text-sm">Daily available hours<input name="hours" className={fieldClass} type="number" min="0.5" max="16" step="0.25" value={hours} onChange={(event) => setHours(Number(event.target.value))} required /></label>
+    <div className="grid grid-cols-2 gap-3">
+      <label className="text-sm">Preferred start time<input name="time" className={fieldClass} type="time" defaultValue="09:00" required /></label>
+      <label className="text-sm">Break minutes<input name="break" className={fieldClass} type="number" min="0" max="60" defaultValue="10" required /></label>
+    </div>
+    <p className="rounded-lg bg-blue-50 px-3 py-2 text-sm text-blue-900">{days} {days === 1 ? "day" : "days"} · {formatMinutes(days * hours * 60)} available including breaks</p>
+    <button className={primaryClass} type="submit" disabled={busy || !valid || days < 1}>{busy ? "Generating..." : "Generate Study Plan"}</button>
+  </form>;
 }

@@ -32,7 +32,8 @@ const WORKSPACE_CARDS = [
     iconBg: "bg-[#e0e7ff] text-[#3730a3]",
     features: [
       "AI Study Notes",
-      "Study Planner",
+      "Study Plan",
+      "Smart Revision",
       "Mind Maps",
       "Flashcards",
       "Practice Quiz",

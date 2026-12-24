@@ -15,17 +15,18 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
+import { SavedStudySource } from "@/components/study-selection/SavedStudySource";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
 import { DashboardShell } from "@/components/DashboardShell";
+import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { RequireAuth } from "@/components/RequireAuth";
-import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useToast } from "@/components/ToastProvider";
 import {
   StudyEmpty,
   StudyError,
   StudyField,
   StudyLoading,
-  emptyScope,
   studyButtonClass,
   studyInputClass,
   studySecondaryButtonClass,
@@ -43,7 +44,7 @@ import type { Flashcard, FlashcardDeck, FlashcardDifficulty, FlashcardCardType, 
 
 export default function FlashcardsPage() {
   const { documents } = useStudyDocumentsContext();
-  const { scope, documentId, setDocument, setScope, loading: scopeLoading } = useStudySelection();
+  const { scope, documentId, valid } = useStudySelection();
   const { pushToast } = useToast();
   const [decks, setDecks] = useState<FlashcardDeck[]>([]);
   const [decksLoading, setDecksLoading] = useState(true);
@@ -62,8 +63,12 @@ export default function FlashcardsPage() {
   const [cardCount, setCardCount] = useState(12);
   const [difficulty, setDifficulty] = useState<FlashcardDifficulty>("Mixed");
   const [cardType, setCardType] = useState<FlashcardCardType>("Mixed");
+  const [deleteTarget, setDeleteTarget] = useState<FlashcardDeck | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deletingRef = useRef(false);
 
-  const activeDocumentId = documentId || documents[0]?.document_id || "";
+  const activeDocumentId = documentId || "";
   const selectedDocument =
     documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
   const defaultTitle = selectedDocument
@@ -167,8 +172,8 @@ export default function FlashcardsPage() {
 
   async function handleGenerate(event: React.FormEvent) {
     event.preventDefault();
-    if (!activeDocumentId) {
-      pushToast("Choose a syllabus first.", "error");
+    if (!activeDocumentId || !valid) {
+      pushToast("Select study material first.", "error");
       return;
     }
     setGenerating(true);
@@ -268,20 +273,39 @@ export default function FlashcardsPage() {
     }
   }
 
-  async function handleDelete() {
-    if (!selected) return;
-    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
+  function requestDelete(deck: FlashcardDeck) {
+    setDeleteError(null);
+    setDeleteTarget(deck);
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    const target = deleteTarget;
     try {
-      await deleteFlashcardDeck(selected.id);
-      setDecks((current) => current.filter((item) => item.id !== selected.id));
-      setSelected(null);
-      setCardsDraft([]);
-      pushToast("Flashcard deck deleted.", "success");
-    } catch (deleteError) {
-      pushToast(
-        deleteError instanceof Error ? deleteError.message : "Could not delete.",
-        "error",
-      );
+      await deleteFlashcardDeck(target.id);
+      const deletedIndex = decks.findIndex((item) => item.id === target.id);
+      const nextDecks = decks.filter((item) => item.id !== target.id);
+      setDecks(nextDecks);
+      if (selected?.id === target.id) {
+        const nextSelected = nextDecks[deletedIndex] ?? nextDecks[deletedIndex - 1] ?? null;
+        if (nextSelected) {
+          selectDeck(nextSelected);
+        } else {
+          setSelected(null);
+          setCardsDraft([]);
+          setTitleDraft("");
+        }
+      }
+      setDeleteTarget(null);
+      pushToast("Flashcard set deleted successfully.", "success");
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Could not delete the flashcard set.");
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
     }
   }
 
@@ -301,6 +325,7 @@ export default function FlashcardsPage() {
         title="Flashcards & Active Recall"
         description="Generate a deck from your syllabus, flip each card, mark what you know and edit any prompt before saving."
       >
+        <StudySelectionBar />
         <div className="space-y-4">
           <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
             <div className="flex items-center gap-2">
@@ -324,15 +349,6 @@ export default function FlashcardsPage() {
               </div>
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <SyllabusTopicSelector
-                  documents={documents}
-                  value={scope}
-                  onChange={setScope}
-                  documentId={documentId || undefined}
-                  onDocumentChange={setDocument}
-                  label="Syllabus"
-                  showScopeSelector={true}
-                />
                 <StudyField label="Deck title">
                   <input
                     className={studyInputClass}
@@ -378,7 +394,7 @@ export default function FlashcardsPage() {
                   </select>
                 </StudyField>
                 <div className="lg:col-span-2">
-                  <button type="submit" className={studyButtonClass} disabled={generating}>
+                  <button type="submit" className={studyButtonClass} disabled={!valid || generating}>
                     {generating ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
@@ -414,23 +430,39 @@ export default function FlashcardsPage() {
             ) : (
               <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
                 {decks.map((deck) => (
-                  <button
+                  <div
                     key={deck.id}
-                    type="button"
-                    onClick={() => selectDeck(deck)}
-                    className={`min-w-[200px] rounded-lg border p-3 text-left transition ${
+                    className={`relative min-w-[210px] max-w-[260px] shrink-0 rounded-lg border transition ${
                       selected?.id === deck.id
                         ? "border-foreground bg-muted"
                         : "border-border bg-muted/40 hover:border-foreground/25"
                     }`}
                   >
-                    <span className="block truncate text-sm font-semibold text-foreground">
-                      {deck.title}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-muted-foreground">
-                      {deck.known_count}/{deck.total_count} known
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => selectDeck(deck)}
+                      className="w-full p-3 pr-10 text-left"
+                    >
+                      <span className="block truncate text-sm font-semibold text-foreground">
+                        {deck.title}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-muted-foreground">
+                        {deck.known_count}/{deck.total_count} known
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        requestDelete(deck);
+                      }}
+                      aria-label={`Delete ${deck.title}`}
+                      title="Delete"
+                      className="absolute right-1.5 top-1.5 inline-flex h-8 w-8 items-center justify-center rounded-[6px] text-[#64748B] transition-colors hover:bg-[#FEF2F2] hover:text-[#DC2626] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -438,6 +470,10 @@ export default function FlashcardsPage() {
 
           {selected ? (
             <section className="rounded-lg border border-border bg-card p-5">
+              <SavedStudySource documentId={selected.document_id} units={selected.cards.flatMap((card) => {
+                const match = /\bUnit\s+(\d+)/i.exec(card.source);
+                return match ? [Number(match[1])] : [];
+              })} />
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <div className="min-w-[240px] flex-1">
                   <StudyField label="Deck title">
@@ -476,7 +512,7 @@ export default function FlashcardsPage() {
                   <button
                     type="button"
                     className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
-                    onClick={() => void handleDelete()}
+                    onClick={() => requestDelete(selected)}
                     aria-label="Delete deck"
                     title="Delete deck"
                   >
@@ -731,6 +767,20 @@ export default function FlashcardsPage() {
             </section>
           ) : null}
         </div>
+        <DeleteConfirmDialog
+          open={Boolean(deleteTarget)}
+          title="Delete Flashcard Set?"
+          itemName={deleteTarget?.title ?? ""}
+          deleting={deleting}
+          error={deleteError}
+          onCancel={() => {
+            if (!deleting) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
+          }}
+          onConfirm={() => void confirmDelete()}
+        />
       </DashboardShell>
     </RequireAuth>
   );

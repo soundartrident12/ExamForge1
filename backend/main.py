@@ -26,10 +26,12 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 import document_outline
+import document_status
 import generation_service
 import storage_service
 from ai_generator import AIConfigurationError, get_generator
@@ -52,6 +54,7 @@ from logo_service import (
     MAX_LOGO_BYTES,
     detect_logo_mime,
     encode_logo_data,
+    normalise_logo_data,
 )
 from generation_service import (
     GenerationStateError,
@@ -91,6 +94,7 @@ from schemas import (
     AnswerKeyResponse,
     AuthResponse,
     DocumentResponse,
+    DocumentUpdateRequest,
     ErrorResponse,
     HealthResponse,
     LoginRequest,
@@ -258,6 +262,129 @@ def _subject_fallback(filename: str) -> str:
     stem = Path(filename).stem
     stem = re.sub(r"[_-]+", " ", stem).strip()
     return stem[:200] or "Examination Subject"
+
+
+def _document_response(document: Document) -> DocumentResponse:
+    """Serialize a syllabus with its effective readiness and real counts."""
+    file_path = document_status.document_file_path(document)
+    status_value, error = document_status.effective_status(document)
+    unit_count, topic_count, subtopic_count = document_status.document_counts(document)
+    return DocumentResponse(
+        document_id=document.id,
+        original_filename=document.original_filename,
+        page_count=document.page_count,
+        subject_name=document.subject_name,
+        course_code=document.course_code,
+        exam_date=document.exam_date,
+        duration=document.duration,
+        max_marks=document.max_marks,
+        difficulty=document.difficulty,
+        institution_name=document.institution_name,
+        exam_title=document.exam_title,
+        logo_data=document.logo_data,
+        segmentation_method=document.segmentation_method,
+        warnings=document.warnings or [],
+        units=[
+            UnitSummary(
+                unit_number=unit.unit_number,
+                title=unit.title,
+                char_count=unit.char_count,
+                page_start=unit.page_start,
+                page_end=unit.page_end,
+                topics=unit.topics or [],
+            )
+            for unit in document_status.ordered_units(document)
+        ],
+        created_at=document.created_at,
+        extraction_status=status_value,
+        extraction_error=error,
+        file_available=file_path is not None,
+        unit_count=unit_count,
+        topic_count=topic_count,
+        subtopic_count=subtopic_count,
+    )
+
+
+async def _extract_syllabus_units(
+    absolute_path: Path,
+) -> tuple[object, object, dict[int, list[dict[str, object]]]]:
+    """Run the existing PDF text, unit and topic extraction pipeline."""
+    extracted = await asyncio.to_thread(
+        extract_pdf, absolute_path, settings.max_pdf_pages
+    )
+    segmentation = await segment_units(extracted)
+    generator = get_generator()
+    topic_results: dict[int, list[dict[str, object]]] = {}
+    for detected_unit in segmentation.units:
+        result = await generator.extract_topics(
+            detected_unit.unit_number,
+            detected_unit.title or f"Unit {detected_unit.unit_number}",
+            detected_unit.content,
+        )
+        rows: list[dict[str, object]] = []
+        for topic in result.topics or []:
+            title = str(topic.title or "").strip()
+            if not title:
+                continue
+            subtopics = [
+                str(value).strip()
+                for value in (topic.subtopics or [])
+                if isinstance(value, str) and value.strip()
+            ]
+            rows.append({"title": title, "subtopics": subtopics})
+        topic_results[detected_unit.unit_number] = rows
+    return extracted, segmentation, topic_results
+
+
+def _unit_payloads(
+    segmentation: object, topic_results: dict[int, list[dict[str, object]]]
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for unit in sorted(segmentation.units, key=lambda item: item.unit_number):
+        rows.append(
+            {
+                "unit_number": unit.unit_number,
+                "title": unit.title or f"Unit {unit.unit_number}",
+                "content": unit.content,
+                "page_start": unit.page_start,
+                "page_end": unit.page_end,
+                "char_count": unit.char_count,
+                "topics": topic_results.get(unit.unit_number, []),
+            }
+        )
+    return rows
+
+
+def _set_document_units(document: Document, rows: list[dict[str, object]]) -> None:
+    """Replace draft/failed units for a new extraction result."""
+    document.units.clear()
+    for row in rows:
+        document.units.append(
+            DocumentUnit(
+                unit_number=int(row["unit_number"]),
+                title=str(row["title"]),
+                content=str(row["content"]),
+                page_start=int(row["page_start"]),
+                page_end=int(row["page_end"]),
+                char_count=int(row["char_count"]),
+                topics=list(row["topics"]),  # type: ignore[arg-type]
+            )
+        )
+
+
+async def _dependency_conflict(
+    session: AsyncSession, document_id: uuid.UUID
+) -> JSONResponse | None:
+    dependencies = await document_status.document_dependencies(session, document_id)
+    if not dependencies:
+        return None
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": document_status.dependency_message(dependencies),
+            "dependencies": dependencies,
+        },
+    )
 
 
 async def _load_paper(
@@ -702,6 +829,8 @@ async def upload_document(
         UploadFile | None,
         File(description="Optional institution logo (PNG, JPG/JPEG or WEBP; max 2 MB)"),
     ] = None,
+    upload_token: Annotated[str | None, Form()] = None,
+    review: Annotated[bool, Form()] = False,
 ) -> DocumentResponse:
     filename = file.filename or "syllabus.pdf"
     if not filename.casefold().endswith(".pdf"):
@@ -709,7 +838,30 @@ async def upload_document(
     if max_marks < 1 or max_marks > 1000:
         raise HTTPException(status_code=422, detail="Max marks must be between 1 and 1000.")
     selected_difficulty = _normalise_difficulty(difficulty)
+    cleaned_token = _clean_optional(upload_token)
+    if cleaned_token is not None and len(cleaned_token) > 100:
+        raise HTTPException(status_code=422, detail="Upload token is too long.")
     logo_data = await _read_logo(logo)
+
+    # Duplicate-submit / network-retry guard: the same upload token reuses the
+    # same row (and never creates a second syllabus record).
+    existing: Document | None = None
+    if cleaned_token:
+        existing = (
+            await session.execute(
+                select(Document)
+                .where(
+                    Document.teacher_id == teacher.id,
+                    Document.upload_token == cleaned_token,
+                )
+                .options(selectinload(Document.units))
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing_status, _ = document_status.effective_status(existing)
+            if existing_status == document_status.STATUS_READY:
+                await file.close()
+                return _document_response(existing)
 
     contents = await file.read()
     await file.close()
@@ -724,111 +876,137 @@ async def upload_document(
         raise HTTPException(status_code=415, detail="The file is not a valid PDF.")
 
     stored = await asyncio.to_thread(storage_service.save_syllabus_pdf, contents)
+    old_path = (
+        document_status.document_file_path(existing) if existing is not None else None
+    )
+
+    if existing is None:
+        document = Document(
+            teacher_id=teacher.id,
+            raw_text="",
+            page_count=0,
+            segmentation_method="failed",
+            warnings=[],
+            extraction_status="failed",
+            extraction_error=None,
+            upload_token=cleaned_token,
+        )
+    else:
+        document = existing
+
+    document.original_filename = filename[:255]
+    document.stored_path = stored.relative_path
+    document.relative_file_path = stored.relative_path
+    document.stored_filename = stored.stored_filename
+    document.mime_type = stored.mime_type
+    document.sha256 = hashlib.sha256(contents).hexdigest()
+    document.file_size = stored.file_size
+    document.subject_name = (
+        _clean_optional(subject_name)
+        or (existing.subject_name if existing is not None else None)
+        or _subject_fallback(filename)
+    )
+    document.course_code = (
+        _clean_optional(course_code)
+        if course_code is not None
+        else (existing.course_code if existing is not None else None)
+    )
+    document.exam_date = (
+        _clean_optional(exam_date)
+        if exam_date is not None
+        else (existing.exam_date if existing is not None else None)
+    )
+    document.duration = (
+        _clean_optional(duration)
+        or (existing.duration if existing is not None else None)
+        or teacher.default_duration
+        or "3 Hours"
+    )
+    document.max_marks = max_marks
+    document.difficulty = selected_difficulty
+    document.institution_name = (
+        _clean_optional(institution_name)
+        or (existing.institution_name if existing is not None else None)
+        or teacher.default_institution_name
+        or settings.default_institution_name
+    )
+    document.exam_title = (
+        _clean_optional(exam_title)
+        or (existing.exam_title if existing is not None else None)
+        or teacher.default_exam_title
+        or settings.default_exam_title
+    )
+    document.logo_data = (
+        logo_data
+        if logo_data is not None
+        else (existing.logo_data if existing is not None else None)
+    )
+    document.upload_token = cleaned_token
+    if existing is None:
+        session.add(document)
 
     try:
-        extracted = await asyncio.to_thread(
-            extract_pdf, stored.absolute_path, settings.max_pdf_pages
+        extracted, segmentation, topic_results = await _extract_syllabus_units(
+            stored.absolute_path
         )
-        segmentation = await segment_units(extracted)
-        generator = get_generator()
-        topic_results = {}
-        for detected_unit in segmentation.units:
-            topic_results[detected_unit.unit_number] = await generator.extract_topics(
-                detected_unit.unit_number,
-                detected_unit.title or f"Unit {detected_unit.unit_number}",
-                detected_unit.content,
-            )
-    except (PdfValidationError, UnitSegmentationError):
-        storage_service.remove_file(stored.absolute_path)
-        raise
     except Exception as exc:  # noqa: BLE001
-        storage_service.remove_file(stored.absolute_path)
-        logger.exception("PDF ingestion failed for %s", filename)
-        raise HTTPException(status_code=422, detail=f"Could not parse the PDF: {exc}") from exc
+        known = isinstance(exc, (PdfValidationError, UnitSegmentationError))
+        detail = str(exc) if known else f"Could not parse the PDF: {exc}"
+        if not known:
+            logger.exception("PDF ingestion failed for %s", filename)
+        document.extraction_status = "failed"
+        document.extraction_error = detail
+        document.warnings = [detail]
+        await session.commit()
+        if old_path is not None:
+            storage_service.remove_file(old_path)
+        raise HTTPException(status_code=422, detail=detail) from exc
 
-    document = Document(
-        teacher_id=teacher.id,
-        original_filename=filename[:255],
-        stored_path=stored.relative_path,
-        relative_file_path=stored.relative_path,
-        stored_filename=stored.stored_filename,
-        mime_type=stored.mime_type,
-        sha256=hashlib.sha256(contents).hexdigest(),
-        file_size=stored.file_size,
-        page_count=extracted.page_count,
-        subject_name=_clean_optional(subject_name) or _subject_fallback(filename),
-        course_code=_clean_optional(course_code),
-        exam_date=_clean_optional(exam_date),
-        duration=_clean_optional(duration) or teacher.default_duration or "3 Hours",
-        max_marks=max_marks,
-        difficulty=selected_difficulty,
-        institution_name=_clean_optional(institution_name)
-        or teacher.default_institution_name
-        or settings.default_institution_name,
-        exam_title=_clean_optional(exam_title)
-        or teacher.default_exam_title
-        or settings.default_exam_title,
-        logo_data=logo_data,
-        raw_text=extracted.full_text,
-        segmentation_method=segmentation.method,
-        warnings=segmentation.warnings,
-    )
-    for unit in sorted(segmentation.units, key=lambda item: item.unit_number):
-        document.units.append(
-            DocumentUnit(
-                unit_number=unit.unit_number,
-                title=unit.title or f"Unit {unit.unit_number}",
-                content=unit.content,
-                page_start=unit.page_start,
-                page_end=unit.page_end,
-                char_count=unit.char_count,
-                topics=[
-                    {
-                        "title": topic.title,
-                        "subtopics": topic.subtopics,
-                    }
-                    for topic in topic_results[unit.unit_number].topics
-                ],
-            )
-        )
-    session.add(document)
-    await session.commit()
+    unit_rows = _unit_payloads(segmentation, topic_results)
+    document.raw_text = extracted.full_text
+    document.page_count = extracted.page_count
+    document.segmentation_method = segmentation.method
+    document.warnings = list(segmentation.warnings or [])
+    if existing is not None and document.units:
+        document.units.clear()
+        await session.flush()
+    _set_document_units(document, unit_rows)
+
+    issues = document_status.structure_issues(document)
+    if issues:
+        error_text = " ".join(issues)
+        document.extraction_status = "failed"
+        document.extraction_error = error_text
+        document.warnings = [*document.warnings, error_text]
+        await session.commit()
+        if old_path is not None:
+            storage_service.remove_file(old_path)
+        raise HTTPException(status_code=422, detail=error_text)
+
+    document.extraction_status = "processing" if review else "ready"
+    document.extraction_error = None
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        if existing is None:
+            storage_service.remove_file(stored.absolute_path)
+        raise HTTPException(
+            status_code=409,
+            detail="This upload was already saved. Refresh the library and try again.",
+        ) from exc
     await session.refresh(document, attribute_names=["units"])
+    if old_path is not None and old_path != stored.absolute_path:
+        storage_service.remove_file(old_path)
     logger.info(
-        "Uploaded %s | pages=%s | units=%s | method=%s",
+        "Uploaded %s | pages=%s | units=%s | method=%s | status=%s",
         filename,
         extracted.page_count,
         [unit.unit_number for unit in document.units],
         segmentation.method,
+        document.extraction_status,
     )
-    return DocumentResponse(
-        document_id=document.id,
-        original_filename=document.original_filename,
-        page_count=document.page_count,
-        subject_name=document.subject_name,
-        course_code=document.course_code,
-        exam_date=document.exam_date,
-        duration=document.duration,
-        max_marks=document.max_marks,
-        difficulty=document.difficulty,
-        institution_name=document.institution_name,
-        exam_title=document.exam_title,
-        logo_data=document.logo_data,
-        segmentation_method=document.segmentation_method,
-        warnings=document.warnings or [],
-        units=[
-            UnitSummary(
-                unit_number=unit.unit_number,
-                title=unit.title,
-                char_count=unit.char_count,
-                page_start=unit.page_start,
-                page_end=unit.page_end,
-                topics=unit.topics or [],
-            )
-            for unit in sorted(document.units, key=lambda item: item.unit_number)
-        ],
-        created_at=document.created_at,
-    )
+    return _document_response(document)
 
 
 @app.get("/api/documents", response_model=list[DocumentResponse], tags=["documents"])
@@ -846,37 +1024,7 @@ async def list_documents(
             .limit(limit)
         )
     ).scalars()
-    return [
-        DocumentResponse(
-            document_id=document.id,
-            original_filename=document.original_filename,
-            page_count=document.page_count,
-            subject_name=document.subject_name,
-            course_code=document.course_code,
-            exam_date=document.exam_date,
-            duration=document.duration,
-            max_marks=document.max_marks,
-            difficulty=document.difficulty,
-            institution_name=document.institution_name,
-            exam_title=document.exam_title,
-            logo_data=document.logo_data,
-            segmentation_method=document.segmentation_method,
-            warnings=document.warnings or [],
-            units=[
-                UnitSummary(
-                    unit_number=unit.unit_number,
-                    title=unit.title,
-                    char_count=unit.char_count,
-                    page_start=unit.page_start,
-                    page_end=unit.page_end,
-                    topics=unit.topics or [],
-                )
-                for unit in sorted(document.units, key=lambda item: item.unit_number)
-            ],
-            created_at=document.created_at,
-        )
-        for document in rows
-    ]
+    return [_document_response(document) for document in rows]
 
 
 @app.get(
@@ -890,19 +1038,247 @@ async def get_document_outline(
     session: SessionDep,
 ) -> DocumentOutlineOut:
     document = await _load_document(session, document_id, teacher.id)
-    try:
-        path = storage_service.resolve_document_path(document.relative_file_path)
-    except StorageError as exc:
+    path = document_status.document_file_path(document)
+    if path is None:
         raise HTTPException(
             status_code=404, detail="Syllabus file is not available."
-        ) from exc
-    if not path.is_file():
-        raise HTTPException(
-            status_code=404, detail="Syllabus file is missing from storage."
         )
     return await asyncio.to_thread(
         document_outline.build_document_outline, document, path
     )
+
+
+@app.patch(
+    "/api/syllabus/{syllabus_id}",
+    response_model=DocumentResponse,
+    tags=["documents"],
+)
+async def update_syllabus(
+    syllabus_id: uuid.UUID,
+    payload: DocumentUpdateRequest,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> DocumentResponse:
+    document = await _load_document(session, syllabus_id, teacher.id)
+    fields = payload.model_fields_set
+    if "subject_name" in fields:
+        cleaned = _clean_optional(payload.subject_name)
+        if not cleaned:
+            raise HTTPException(status_code=422, detail="Subject name is required.")
+        document.subject_name = cleaned[:255]
+    if "course_code" in fields:
+        document.course_code = _clean_optional(payload.course_code)
+    if "units" in fields and payload.units is not None:
+        status_value, _ = document_status.effective_status(document)
+        if status_value == document_status.STATUS_READY:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Extracted structure can only be edited before the syllabus "
+                    "is confirmed."
+                ),
+            )
+        dependencies = await document_status.document_dependencies(session, document.id)
+        if dependencies:
+            raise HTTPException(
+                status_code=409,
+                detail=document_status.dependency_message(dependencies),
+            )
+        units_by_number = {
+            unit.unit_number: unit for unit in document_status.ordered_units(document)
+        }
+        seen_units: set[int] = set()
+        for update in payload.units:
+            if update.unit_number in seen_units:
+                raise HTTPException(
+                    status_code=422, detail="Each unit may appear only once."
+                )
+            seen_units.add(update.unit_number)
+            unit = units_by_number.get(update.unit_number)
+            if unit is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unit {update.unit_number} does not exist in this syllabus.",
+                )
+            if update.title is not None:
+                title = update.title.strip()
+                if not title:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Unit {update.unit_number} title cannot be empty.",
+                    )
+                unit.title = title[:255]
+            if update.topics is not None:
+                stored_topics = unit.topics if isinstance(unit.topics, list) else []
+                if len(update.topics) != len(stored_topics):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Topic and subtopic counts cannot be changed here; "
+                            "edit titles only to preserve stable identifiers."
+                        ),
+                    )
+                cleaned_topics: list[dict[str, object]] = []
+                for index, topic_update in enumerate(update.topics):
+                    original = (
+                        stored_topics[index]
+                        if isinstance(stored_topics[index], dict)
+                        else {}
+                    )
+                    original_subtopics = original.get("subtopics") or []
+                    if len(topic_update.subtopics) != len(original_subtopics):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                "Topic and subtopic counts cannot be changed here; "
+                                "edit titles only to preserve stable identifiers."
+                            ),
+                        )
+                    title = topic_update.title.strip()
+                    if not title:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Unit {update.unit_number} has an empty topic title.",
+                        )
+                    subtopics: list[str] = []
+                    for subtopic in topic_update.subtopics:
+                        cleaned_subtopic = subtopic.strip()
+                        if not cleaned_subtopic:
+                            raise HTTPException(
+                                status_code=422,
+                                detail="Subtopic titles cannot be empty.",
+                            )
+                        subtopics.append(cleaned_subtopic[:255])
+                    cleaned_topics.append({"title": title[:255], "subtopics": subtopics})
+                unit.topics = cleaned_topics
+    await session.commit()
+    await session.refresh(document, attribute_names=["units"])
+    return _document_response(document)
+
+
+@app.post(
+    "/api/syllabus/{syllabus_id}/confirm",
+    response_model=DocumentResponse,
+    tags=["documents"],
+)
+async def confirm_syllabus(
+    syllabus_id: uuid.UUID,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> DocumentResponse:
+    document = await _load_document(session, syllabus_id, teacher.id)
+    status_value, error = document_status.effective_status(document)
+    if status_value == document_status.STATUS_READY:
+        return _document_response(document)
+    if (document.extraction_status or "").strip().lower() == "failed":
+        raise HTTPException(
+            status_code=422,
+            detail=error or "Extraction failed. Re-extract the PDF before confirming.",
+        )
+    if document_status.document_file_path(document) is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Original PDF file is missing from storage.",
+        )
+    issues = document_status.structure_issues(document)
+    if issues:
+        raise HTTPException(status_code=422, detail=" ".join(issues))
+    document.extraction_status = "ready"
+    document.extraction_error = None
+    await session.commit()
+    await session.refresh(document, attribute_names=["units"])
+    return _document_response(document)
+
+
+@app.post(
+    "/api/syllabus/{syllabus_id}/extract",
+    response_model=DocumentResponse,
+    tags=["documents"],
+)
+async def reextract_syllabus(
+    syllabus_id: uuid.UUID,
+    teacher: CurrentTeacher,
+    session: SessionDep,
+) -> DocumentResponse:
+    document = await _load_document(session, syllabus_id, teacher.id)
+    status_value, _ = document_status.effective_status(document)
+    if status_value == document_status.STATUS_READY:
+        return _document_response(document)
+    if status_value == document_status.STATUS_PROCESSING:
+        raise HTTPException(
+            status_code=409,
+            detail="This syllabus is already extracted and awaiting confirmation.",
+        )
+    dependencies = await document_status.document_dependencies(session, document.id)
+    if dependencies:
+        raise HTTPException(
+            status_code=409,
+            detail=document_status.dependency_message(dependencies),
+        )
+    path = document_status.document_file_path(document)
+    if path is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Original PDF file is missing from storage. Upload a replacement "
+                "PDF to recover this syllabus."
+            ),
+        )
+    try:
+        extracted, segmentation, topic_results = await _extract_syllabus_units(path)
+    except Exception as exc:  # noqa: BLE001
+        known = isinstance(exc, (PdfValidationError, UnitSegmentationError))
+        detail = str(exc) if known else f"Could not parse the PDF: {exc}"
+        document.extraction_status = "failed"
+        document.extraction_error = detail
+        document.warnings = [*(document.warnings or []), detail]
+        await session.commit()
+        raise HTTPException(status_code=422, detail=detail) from exc
+
+    unit_rows = _unit_payloads(segmentation, topic_results)
+    existing_by_number = {
+        unit.unit_number: unit for unit in list(document.units or [])
+    }
+    for row in unit_rows:
+        number = int(row["unit_number"])
+        unit = existing_by_number.pop(number, None)
+        if unit is None:
+            unit = DocumentUnit(
+                unit_number=number,
+                title=str(row["title"]),
+                content=str(row["content"]),
+                page_start=int(row["page_start"]),
+                page_end=int(row["page_end"]),
+                char_count=int(row["char_count"]),
+                topics=list(row["topics"]),  # type: ignore[arg-type]
+            )
+            document.units.append(unit)
+        else:
+            unit.title = str(row["title"])
+            unit.content = str(row["content"])
+            unit.page_start = int(row["page_start"])
+            unit.page_end = int(row["page_end"])
+            unit.char_count = int(row["char_count"])
+            unit.topics = list(row["topics"])  # type: ignore[assignment]
+    for orphan in existing_by_number.values():
+        document.units.remove(orphan)
+
+    document.raw_text = extracted.full_text
+    document.page_count = extracted.page_count
+    document.segmentation_method = segmentation.method
+    document.warnings = list(segmentation.warnings or [])
+    issues = document_status.structure_issues(document)
+    if issues:
+        error_text = " ".join(issues)
+        document.extraction_status = "failed"
+        document.extraction_error = error_text
+        await session.commit()
+        raise HTTPException(status_code=422, detail=error_text)
+    document.extraction_status = "ready"
+    document.extraction_error = None
+    await session.commit()
+    await session.refresh(document, attribute_names=["units"])
+    return _document_response(document)
 
 
 @app.delete("/api/syllabus/{syllabus_id}", status_code=204, tags=["documents"])
@@ -910,15 +1286,26 @@ async def delete_syllabus(
     syllabus_id: uuid.UUID,
     teacher: CurrentTeacher,
     session: SessionDep,
-) -> None:
-    document = await _load_document(session, syllabus_id, teacher.id)
-    try:
-        path = storage_service.resolve_document_path(document.relative_file_path)
-        storage_service.remove_file(path)
-    except StorageError:
-        pass
+):
+    document = (
+        await session.execute(
+            select(Document)
+            .where(Document.id == syllabus_id, Document.teacher_id == teacher.id)
+            .options(selectinload(Document.units))
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if document is None:
+        raise HTTPException(status_code=404, detail="Uploaded document not found")
+    conflict = await _dependency_conflict(session, document.id)
+    if conflict is not None:
+        return conflict
+    path = document_status.document_file_path(document)
     await session.delete(document)
     await session.commit()
+    if path is not None:
+        storage_service.remove_file(path)
+    return None
 
 
 @app.post(
@@ -934,6 +1321,18 @@ async def create_paper(
     teacher: CurrentTeacher,
 ) -> PaperCreatedOut:
     document = await _load_document(session, payload.document_id, teacher.id)
+    readiness, readiness_error = document_status.effective_status(document)
+    if readiness != document_status.STATUS_READY:
+        if readiness == document_status.STATUS_PROCESSING:
+            raise HTTPException(
+                status_code=409,
+                detail="Confirm this syllabus in the Syllabus Library before creating a paper.",
+            )
+        raise HTTPException(
+            status_code=422,
+            detail=readiness_error
+            or "This syllabus is not ready. Re-extract it before creating a paper.",
+        )
     if sorted(unit.unit_number for unit in document.units) != [1, 2, 3, 4, 5]:
         raise HTTPException(
             status_code=422,
@@ -970,6 +1369,11 @@ async def create_paper(
     )
     max_marks = pattern.total_marks
 
+    try:
+        paper_logo_data = normalise_logo_data(payload.logo_data)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     paper = QuestionPaper(
         document_id=document.id,
         teacher_id=teacher.id,
@@ -1002,7 +1406,7 @@ async def create_paper(
         or document.exam_title
         or teacher.default_exam_title
         or settings.default_exam_title,
-        logo_data=document.logo_data,
+        logo_data=paper_logo_data or document.logo_data,
         selected_units=selected_units,
         selected_topics=selected_topics,
         per_unit_pattern=[item.model_dump() for item in pattern.per_unit],
@@ -1442,15 +1846,10 @@ async def stream_document_file(
 ) -> FileResponse:
     """Serve the original syllabus inline for the authorised PDF viewer."""
     document = await _load_document(session, document_id, teacher.id)
-    try:
-        path = storage_service.resolve_document_path(document.relative_file_path)
-    except StorageError as exc:
+    path = document_status.document_file_path(document)
+    if path is None:
         raise HTTPException(
             status_code=404, detail="Syllabus file is not available."
-        ) from exc
-    if not path.is_file():
-        raise HTTPException(
-            status_code=404, detail="Syllabus file is missing from storage."
         )
     return FileResponse(
         path,
@@ -1466,15 +1865,10 @@ async def download_syllabus(
     syllabus_id: uuid.UUID, session: SessionDep, teacher: CurrentTeacher
 ) -> FileResponse:
     document = await _load_document(session, syllabus_id, teacher.id)
-    try:
-        path = storage_service.resolve_document_path(document.relative_file_path)
-    except StorageError as exc:
+    path = document_status.document_file_path(document)
+    if path is None:
         raise HTTPException(
             status_code=404, detail="Syllabus file is not available."
-        ) from exc
-    if not path.is_file():
-        raise HTTPException(
-            status_code=404, detail="Syllabus file is missing from storage."
         )
     return FileResponse(
         path,

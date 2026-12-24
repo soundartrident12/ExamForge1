@@ -467,6 +467,9 @@ class UnitSummary(BaseModel):
     topics: list[dict[str, Any]] = Field(default_factory=list)
 
 
+ExtractionStatus = Literal["processing", "ready", "failed"]
+
+
 class DocumentResponse(BaseModel):
     document_id: uuid.UUID
     original_filename: str
@@ -484,6 +487,43 @@ class DocumentResponse(BaseModel):
     warnings: list[str]
     units: list[UnitSummary]
     created_at: datetime
+    extraction_status: ExtractionStatus = "ready"
+    extraction_error: str | None = None
+    file_available: bool = True
+    unit_count: int = 0
+    topic_count: int = 0
+    subtopic_count: int = 0
+
+
+class DocumentTopicUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    subtopics: list[str] = Field(default_factory=list, max_length=50)
+
+
+class DocumentUnitUpdate(BaseModel):
+    unit_number: int = Field(ge=1, le=50)
+    title: str | None = Field(default=None, max_length=255)
+    topics: list[DocumentTopicUpdate] | None = None
+
+
+class DocumentUpdateRequest(BaseModel):
+    """Supported preview/library edits.
+
+    Metadata edits are always safe.  Structure edits keep unit positions and
+    topic indices intact (they only rename in place) so deterministic outline
+    IDs and existing references stay stable; the route additionally restricts
+    structure edits to unconfirmed drafts/failed extractions.
+    """
+
+    subject_name: str | None = Field(default=None, max_length=255)
+    course_code: str | None = Field(default=None, max_length=100)
+    units: list[DocumentUnitUpdate] | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one_change(self) -> DocumentUpdateRequest:
+        if not self.model_fields_set.intersection({"subject_name", "course_code", "units"}):
+            raise ValueError("Provide at least one field to update")
+        return self
 
 
 class PaperCreateRequest(BaseModel):
@@ -495,6 +535,7 @@ class PaperCreateRequest(BaseModel):
     difficulty: Difficulty | None = None
     institution_name: str | None = Field(default=None, max_length=255)
     exam_title: str | None = Field(default=None, max_length=255)
+    logo_data: str | None = Field(default=None, max_length=3_000_000)
     selected_units: list[int] | None = None
     selected_topics: dict[str, list[str]] | None = None
     pattern: PatternDefinition | None = None

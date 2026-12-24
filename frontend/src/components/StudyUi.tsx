@@ -1,19 +1,18 @@
 "use client";
 
-import { AlertTriangle, BookOpen, Loader2, Sparkles } from "lucide-react";
-import Link from "next/link";
+import { AlertTriangle, Loader2, Sparkles } from "lucide-react";
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
-  useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { getDocuments } from "@/lib/api";
-import type { DocumentResponse, StudyScope } from "@/lib/types";
+import { isReady, upsertDocument } from "@/components/syllabus/shared";
+import type { DocumentResponse } from "@/lib/types";
 
 export function formatStudyDate(value: string): string {
   return new Date(`${value}T00:00:00`).toLocaleDateString("en-IN", {
@@ -42,16 +41,12 @@ export function formatMinutes(minutes: number): string {
   return `${rest}m`;
 }
 
-export function emptyScope(): StudyScope {
-  return { selected_units: [], selected_topics: {}, selected_subtopics: {} };
-}
-
 const subscribeToNothing = () => () => {};
 
 function isoDateWithOffset(offsetDays: number): string {
   const date = new Date();
   date.setDate(date.getDate() + offsetDays);
-  return date.toISOString().slice(0, 10);
+  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
 }
 
 /**
@@ -65,57 +60,6 @@ export function useStudyDate(offsetDays = 0): string {
     () => isoDateWithOffset(offsetDays),
     () => "",
   );
-}
-
-export function useStudyDocuments() {
-  const [documents, setDocuments] = useState<DocumentResponse[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    getDocuments(100)
-      .then((rows) => {
-        if (!cancelled) {
-          setDocuments(rows);
-          setError(null);
-        }
-      })
-      .catch((loadError) => {
-        if (!cancelled) {
-          setError(
-            loadError instanceof Error
-              ? loadError.message
-              : "Could not load your syllabus files.",
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const reload = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const rows = await getDocuments(100);
-      setDocuments(rows);
-    } catch (loadError) {
-      setError(
-        loadError instanceof Error
-          ? loadError.message
-          : "Could not load your syllabus files.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  return { documents, loading, error, reload };
 }
 
 export function StudyLoading({ label = "Loading study workspace…" }: { label?: string }) {
@@ -190,119 +134,6 @@ export const studyButtonClass =
 export const studySecondaryButtonClass =
   "inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-input bg-background px-3 py-2 text-xs font-semibold text-foreground transition hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50";
 
-export function StudyDocumentSelect({
-  documents,
-  value,
-  onChange,
-  label = "Syllabus",
-}: {
-  documents: DocumentResponse[];
-  value: string;
-  onChange: (documentId: string) => void;
-  label?: string;
-}) {
-  if (!documents.length) {
-    return (
-      <div className="rounded-lg border border-dashed border-border bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
-        No syllabus uploaded yet.{" "}
-        <Link href="/dashboard/create" className="font-semibold text-foreground underline">
-          Upload one in the Exam workspace
-        </Link>{" "}
-        — STUDY reuses the same extracted units.
-      </div>
-    );
-  }
-  return (
-    <StudyField label={label} hint="STUDY reuses your existing syllabus extraction.">
-      <select
-        className={studyInputClass}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      >
-        <option value="">Choose a syllabus…</option>
-        {documents.map((document) => (
-          <option key={document.document_id} value={document.document_id}>
-            {document.subject_name || document.original_filename} ·{" "}
-            {document.units.length} units
-          </option>
-        ))}
-      </select>
-    </StudyField>
-  );
-}
-
-export function UnitScopePicker({
-  document,
-  value,
-  onChange,
-}: {
-  document: DocumentResponse | null;
-  value: StudyScope;
-  onChange: (scope: StudyScope) => void;
-}) {
-  const selected = useMemo(() => new Set(value.selected_units), [value.selected_units]);
-  if (!document) return null;
-
-  function toggle(unitNumber: number) {
-    const next = new Set(selected);
-    if (next.has(unitNumber)) next.delete(unitNumber);
-    else next.add(unitNumber);
-    onChange({
-      selected_units: [...next].sort((left, right) => left - right),
-      selected_topics: {},
-      selected_subtopics: {},
-    });
-  }
-
-  return (
-    <div className="rounded-lg border border-border bg-muted/40 p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs font-medium uppercase tracking-[0.1em] text-muted-foreground">
-          Units in scope
-        </p>
-        <button
-          type="button"
-          onClick={() => onChange(emptyScope())}
-          className={`min-h-8 rounded-full px-3 py-1 text-[11px] font-medium transition ${
-            selected.size === 0
-              ? "bg-primary text-primary-foreground"
-              : "border border-border bg-background text-muted-foreground hover:border-foreground/30"
-          }`}
-        >
-          All units
-        </button>
-      </div>
-      <div className="mt-2 flex flex-wrap gap-1.5">
-        {document.units.map((unit) => {
-          const active = selected.has(unit.unit_number);
-          return (
-            <button
-              key={unit.unit_number}
-              type="button"
-              aria-pressed={active}
-              onClick={() => toggle(unit.unit_number)}
-              className={`min-h-8 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                active
-                  ? "border-foreground bg-foreground text-background"
-                  : "border-border bg-background text-muted-foreground hover:border-foreground/30"
-              }`}
-            >
-              Unit {unit.unit_number}
-              {unit.title ? ` · ${unit.title}` : ""}
-            </button>
-          );
-        })}
-      </div>
-      <p className="mt-2 text-[11px] leading-5 text-muted-foreground">
-        {selected.size
-          ? `Only the ${selected.size} selected unit(s) will be used. Every topic inside them is included.`
-          : "All units and topics are included."}{" "}
-        <BookOpen className="inline size-3" />
-      </p>
-    </div>
-  );
-}
-
 // Documents context for study workspace
 
 interface StudyDocumentsContextValue {
@@ -314,19 +145,20 @@ interface StudyDocumentsContextValue {
 const StudyDocumentsContext = createContext<StudyDocumentsContextValue | null>(null);
 
 export function StudyDocumentsProvider({ children, value }: { children: ReactNode; value: DocumentResponse[] }) {
-  const [documents, setDocuments] = useState<DocumentResponse[]>(value);
-  const [loading, setLoading] = useState(false);
+  const [documents, setDocuments] = useState<DocumentResponse[]>(() =>
+    value.filter((document) => isReady(document)),
+  );
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const request = useRef<Promise<DocumentResponse[]> | null>(null);
   useEffect(() => {
     let cancelled = false;
-    setTimeout(() => {
-      if (!cancelled) setLoading(true);
-    }, 0);
-    getDocuments(100)
+    request.current ??= getDocuments(100);
+    request.current
       .then((rows) => {
         if (!cancelled) {
-          setDocuments(rows);
+          setDocuments(rows.filter((document) => isReady(document)));
           setError(null);
         }
       })
@@ -345,6 +177,24 @@ export function StudyDocumentsProvider({ children, value }: { children: ReactNod
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    function handleUpdated(event: Event) {
+      const detail = (event as CustomEvent<DocumentResponse>).detail;
+      if (!detail?.document_id) return;
+      setDocuments((current) =>
+        upsertDocument(current, detail)
+          .filter((document) => isReady(document))
+          .sort(
+            (a, b) =>
+              new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+          ),
+      );
+    }
+    window.addEventListener("examforge:syllabus-updated", handleUpdated);
+    return () =>
+      window.removeEventListener("examforge:syllabus-updated", handleUpdated);
   }, []);
 
   return (

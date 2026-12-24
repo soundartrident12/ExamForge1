@@ -6,8 +6,9 @@ export default function CreateQuestionPaperPage() {
   return (
     <RequireAuth>
       <DashboardShell
+        academic
         title="Create Question Paper"
-        description="Upload a syllabus PDF, select the units and topics you need, then configure the question pattern."
+        description="Select a syllabus from your library, choose the units and topics you need, then configure the question pattern."
       >
         <UploadDashboard />
       </DashboardShell>

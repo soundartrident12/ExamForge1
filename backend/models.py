@@ -152,6 +152,13 @@ class Document(Base):
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     segmentation_method: Mapped[str] = mapped_column(String(20), default="regex")
     warnings: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    # Shared syllabus extraction lifecycle. Legacy rows default to ready and are
+    # additionally validated against their stored units/file by document_status.
+    extraction_status: Mapped[str] = mapped_column(
+        String(20), default="ready", server_default="ready", nullable=False
+    )
+    extraction_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    upload_token: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -432,6 +439,8 @@ class StudyPlanTask(Base):
     subtopic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     scheduled_date: Mapped[date] = mapped_column(Date, nullable=False)
     target_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_minute: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     priority: Mapped[str] = mapped_column(String(10), default="Medium", nullable=False)
     kind: Mapped[str] = mapped_column(String(20), default="study", nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
@@ -443,6 +452,25 @@ class StudyPlanTask(Base):
     )
 
     plan: Mapped[StudyPlan] = relationship(back_populates="tasks")
+
+
+class LearningEvent(Base):
+    """Recorded learning activity, independent of editable planner records."""
+
+    __tablename__ = "learning_events"
+    __table_args__ = (
+        Index("ix_learning_events_owner_document_date", "teacher_id", "document_id", "occurred_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    teacher_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False)
+    document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    unit_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    topic_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    subtopic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 
 
 class MindMap(Base):

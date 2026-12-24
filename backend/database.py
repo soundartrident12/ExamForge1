@@ -73,6 +73,12 @@ async def init_db() -> None:
             "ALTER TABLE documents ADD COLUMN IF NOT EXISTS stored_filename VARCHAR(255)",
             "ALTER TABLE documents ADD COLUMN IF NOT EXISTS relative_file_path TEXT",
             "ALTER TABLE documents ADD COLUMN IF NOT EXISTS mime_type VARCHAR(100) NOT NULL DEFAULT 'application/pdf'",
+            # Shared Syllabus Library lifecycle (additive, existing rows stay ready).
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_status VARCHAR(20) NOT NULL DEFAULT 'ready'",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_error TEXT",
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS upload_token VARCHAR(100)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_teacher_upload_token "
+            "ON documents (teacher_id, upload_token) WHERE upload_token IS NOT NULL",
             "ALTER TABLE documents ALTER COLUMN stored_path DROP NOT NULL",
             "CREATE INDEX IF NOT EXISTS ix_documents_relative_file_path ON documents (relative_file_path)",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_paper_documents_current "
@@ -84,6 +90,8 @@ async def init_db() -> None:
             "ALTER TABLE practice_quizzes ADD COLUMN IF NOT EXISTS timer_seconds INTEGER",
             "ALTER TABLE quiz_attempts ADD COLUMN IF NOT EXISTS time_taken_seconds INTEGER",
             "ALTER TABLE quiz_attempts ADD COLUMN IF NOT EXISTS marked_for_review JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE study_plan_tasks ADD COLUMN IF NOT EXISTS start_minute INTEGER",
+            "ALTER TABLE study_plan_tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ",
             # VIDEO GENERATION TABLE
             """CREATE TABLE IF NOT EXISTS video_generations (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

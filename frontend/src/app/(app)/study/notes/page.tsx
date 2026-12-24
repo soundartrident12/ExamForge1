@@ -10,8 +10,11 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { SavedStudySource } from "@/components/study-selection/SavedStudySource";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
 import { DashboardShell } from "@/components/DashboardShell";
+import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { RequireAuth } from "@/components/RequireAuth";
 import { useToast } from "@/components/ToastProvider";
 import {
@@ -25,7 +28,6 @@ import {
   studySecondaryButtonClass,
   useStudyDocumentsContext,
 } from "@/components/StudyUi";
-import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useStudySelection } from "@/context/StudySelectionContext";
 import {
   deleteNote,
@@ -34,11 +36,11 @@ import {
   getNotes,
   updateNote,
 } from "@/lib/api";
-import type { NoteSection, StudyNote, DocumentResponse } from "@/lib/types";
+import type { NoteSection, StudyNote } from "@/lib/types";
 
 export default function StudyNotesPage() {
   const { documents, loading: documentsLoading } = useStudyDocumentsContext();
-  const { scope, documentId, setDocument, setUnit, setTopic, setSubtopic, setScope, loading: scopeLoading } = useStudySelection();
+  const { scope, documentId, valid } = useStudySelection();
   const { pushToast } = useToast();
   const [notes, setNotes] = useState<StudyNote[]>([]);
   const [notesLoading, setNotesLoading] = useState(true);
@@ -50,16 +52,12 @@ export default function StudyNotesPage() {
   const [generating, setGenerating] = useState(false);
 
   const [noteTitle, setNoteTitle] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<StudyNote | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deletingRef = useRef(false);
 
-  const activeDocumentId = documentId || documents[0]?.document_id || "";
-  const selectedDocument =
-    documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
-  const selectedUnit = useMemo(() => {
-    const units = selectedDocument?.units ?? [];
-    return units.find((unit: { unit_number: number }) => unit.unit_number === scope.selected_units[0]) ?? units[0] ?? null;
-  }, [selectedDocument, scope.selected_units]);
-  const activeUnitNumber = selectedUnit?.unit_number ?? 0;
-  const activeTopicTitle = scope.selected_topics[String(activeUnitNumber)]?.[0] ?? selectedUnit?.topics[0]?.title ?? "";
+  const activeDocumentId = documentId || "";
 
   useEffect(() => {
     let cancelled = false;
@@ -104,16 +102,15 @@ export default function StudyNotesPage() {
 
   async function handleGenerate(event: React.FormEvent) {
     event.preventDefault();
-    if (!activeDocumentId) {
-      pushToast("Choose a syllabus first.", "error");
+    if (!activeDocumentId || !valid) {
+      pushToast("Select study material first.", "error");
       return;
     }
     setGenerating(true);
     try {
       const created = await generateNote({
         document_id: activeDocumentId,
-        unit_number: activeUnitNumber,
-        topic_title: activeTopicTitle || null,
+        scope,
         title: noteTitle.trim() || null,
       });
       setNotes((current) => [created, ...current]);
@@ -187,19 +184,39 @@ export default function StudyNotesPage() {
     }
   }
 
-  async function handleDelete() {
-    if (!selected) return;
-    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
+  function requestDelete(note: StudyNote) {
+    setDeleteError(null);
+    setDeleteTarget(note);
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    const target = deleteTarget;
     try {
-      await deleteNote(selected.id);
-      setNotes((current) => current.filter((item) => item.id !== selected.id));
-      setSelected(null);
-      pushToast("Study note deleted.", "success");
-    } catch (deleteError) {
-      pushToast(
-        deleteError instanceof Error ? deleteError.message : "Could not delete the note.",
-        "error",
-      );
+      await deleteNote(target.id);
+      const deletedIndex = notes.findIndex((item) => item.id === target.id);
+      const nextNotes = notes.filter((item) => item.id !== target.id);
+      setNotes(nextNotes);
+      if (selected?.id === target.id) {
+        const nextSelected = nextNotes[deletedIndex] ?? nextNotes[deletedIndex - 1] ?? null;
+        if (nextSelected) {
+          selectNote(nextSelected);
+        } else {
+          setSelected(null);
+          setTitleDraft("");
+          setSectionsDraft([]);
+        }
+      }
+      setDeleteTarget(null);
+      pushToast("Note deleted successfully.", "success");
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Could not delete the note.");
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
     }
   }
 
@@ -209,6 +226,7 @@ export default function StudyNotesPage() {
         title="AI Study Notes"
         description="Generate structured notes from your extracted syllabus, then edit the headings and points. Source facts and generated guidance are labelled separately."
       >
+        <StudySelectionBar />
         <div className="space-y-4">
           <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
             <div className="flex items-center gap-2">
@@ -218,8 +236,8 @@ export default function StudyNotesPage() {
               <div>
                 <h2 className="type-card-title text-foreground">Generate a note</h2>
                 <p className="text-xs text-muted-foreground">
-                  Notes stay grounded in the selected unit and avoid inventing syllabus
-                  facts.
+                  Notes cover the selected topics and subtopics in syllabus order.
+                  Large selections are processed in batches.
                 </p>
               </div>
             </div>
@@ -235,26 +253,17 @@ export default function StudyNotesPage() {
               <StudyLoading label="Loading syllabus files…" />
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <SyllabusTopicSelector
-                  documents={documents}
-                  value={scope}
-                  onChange={setScope}
-                  documentId={documentId || undefined}
-                  onDocumentChange={setDocument}
-                  label="Syllabus"
-                  showScopeSelector={true}
-                />
                 <StudyField label="Note title (optional)">
                   <input
                     className={studyInputClass}
                     value={noteTitle}
                     onChange={(event) => setNoteTitle(event.target.value)}
                     maxLength={200}
-                    placeholder="Leave blank to use the topic name"
+                    placeholder="Leave blank to use the selected material"
                   />
                 </StudyField>
                 <div className="lg:col-span-2 flex flex-wrap gap-3">
-                  <button type="submit" className={studyButtonClass} disabled={generating}>
+                  <button type="submit" className={studyButtonClass} disabled={!valid || generating}>
                     {generating ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
@@ -290,26 +299,42 @@ export default function StudyNotesPage() {
             ) : (
               <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
                 {notes.map((note) => (
-                  <button
+                  <div
                     key={note.id}
-                    type="button"
-                    onClick={() => selectNote(note)}
-                    className={`min-w-[210px] rounded-lg border p-3 text-left transition ${
+                    className={`relative min-w-[220px] max-w-[260px] shrink-0 rounded-lg border transition ${
                       selected?.id === note.id
                         ? "border-foreground bg-muted"
                         : "border-border bg-muted/40 hover:border-foreground/25"
                     }`}
                   >
-                    <span className="block truncate text-sm font-semibold text-foreground">
-                      {note.title}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-muted-foreground">
-                      Unit {note.unit_number} · {note.generation_source}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-foreground">
-                      {formatStudyDateTime(note.updated_at)}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => selectNote(note)}
+                      className="w-full p-3 pr-10 text-left"
+                    >
+                      <span className="block truncate text-sm font-semibold text-foreground">
+                        {note.title}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-muted-foreground">
+                        Unit {note.unit_number} · {note.generation_source}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-foreground">
+                        {formatStudyDateTime(note.updated_at)}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        requestDelete(note);
+                      }}
+                      aria-label={`Delete ${note.title}`}
+                      title="Delete"
+                      className="absolute right-1.5 top-1.5 inline-flex h-8 w-8 items-center justify-center rounded-[6px] text-[#64748B] transition-colors hover:bg-[#FEF2F2] hover:text-[#DC2626] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -317,6 +342,7 @@ export default function StudyNotesPage() {
 
           {selected ? (
             <section className="rounded-lg border border-border bg-card p-5">
+              <SavedStudySource documentId={selected.document_id} />
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <div className="min-w-[250px] flex-1">
                   <StudyField label="Note title">
@@ -365,7 +391,7 @@ export default function StudyNotesPage() {
                   <button
                     type="button"
                     className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
-                    onClick={() => void handleDelete()}
+                    onClick={() => requestDelete(selected)}
                     aria-label="Delete note"
                     title="Delete note"
                   >
@@ -453,6 +479,20 @@ export default function StudyNotesPage() {
           ) : null}
 
         </div>
+        <DeleteConfirmDialog
+          open={Boolean(deleteTarget)}
+          title="Delete Note?"
+          itemName={deleteTarget?.title ?? ""}
+          deleting={deleting}
+          error={deleteError}
+          onCancel={() => {
+            if (!deleting) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
+          }}
+          onConfirm={() => void confirmDelete()}
+        />
       </DashboardShell>
     </RequireAuth>
   );

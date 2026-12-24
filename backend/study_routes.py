@@ -51,6 +51,7 @@ from study_schemas import (
     TimeAllocationUpdateRequest,
 )
 import study_service
+from learning_service import LearningQuery, RecallInput, learning_snapshot, rate_recall
 
 router = APIRouter(prefix="/api/study", tags=["study"])
 
@@ -72,6 +73,16 @@ async def get_study_progress(
     teacher: CurrentTeacher, session: SessionDep
 ) -> StudyProgressOut:
     return await study_service.build_progress(session, teacher.id)
+
+
+@router.post("/learning/snapshot")
+async def get_learning_snapshot(payload: LearningQuery, teacher: CurrentTeacher, session: SessionDep):
+    return await learning_snapshot(session, teacher.id, payload)
+
+
+@router.post("/learning/recall")
+async def save_learning_recall(payload: RecallInput, teacher: CurrentTeacher, session: SessionDep):
+    return await rate_recall(session, teacher.id, payload)
 
 
 # ---------------------------------------------------------------------------

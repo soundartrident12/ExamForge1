@@ -11,17 +11,18 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { SavedStudySource } from "@/components/study-selection/SavedStudySource";
+import { StudySelectionBar } from "@/components/study-selection/StudySelectionBar";
 import { DashboardShell } from "@/components/DashboardShell";
+import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { RequireAuth } from "@/components/RequireAuth";
-import { SyllabusTopicSelector } from "@/components/SyllabusTopicSelector";
 import { useToast } from "@/components/ToastProvider";
 import {
   StudyEmpty,
   StudyError,
   StudyField,
   StudyLoading,
-  emptyScope,
   formatStudyDateTime,
   studyButtonClass,
   studyInputClass,
@@ -35,13 +36,22 @@ import {
   getQuizzes,
   submitQuizAttempt,
 } from "@/lib/api";
-import type { PracticeQuiz, QuizAttempt, QuizQuestion, QuizQuestionType, QuizDifficulty, QuizMode, QuizTimer, DocumentResponse } from "@/lib/types";
+import type { PracticeQuiz, QuizAttempt, QuizQuestion, QuizQuestionType, DocumentResponse } from "@/lib/types";
 
 const LETTERS = ["A", "B", "C", "D"] as const;
 
+/**
+ * Keeps the question-count field as a plain digit string so the user can
+ * clear it while typing. Leading zeros are dropped and non-digits rejected.
+ */
+function sanitizeQuestionCount(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  return digits.replace(/^0+/, "");
+}
+
 export default function PracticeQuizzesPage() {
   const { documents } = useStudyDocumentsContext();
-  const { scope, documentId, setDocument, setScope, loading: scopeLoading } = useStudySelection();
+  const { scope, documentId, valid } = useStudySelection();
   const { pushToast } = useToast();
   const [quizzes, setQuizzes] = useState<PracticeQuiz[]>([]);
   const [quizzesLoading, setQuizzesLoading] = useState(true);
@@ -55,13 +65,14 @@ export default function PracticeQuizzesPage() {
   const [generating, setGenerating] = useState(false);
 
   const [title, setTitle] = useState("");
-  const [questionCount, setQuestionCount] = useState(10);
+  const [questionCountInput, setQuestionCountInput] = useState("10");
   const [questionType, setQuestionType] = useState<QuizQuestionType>("Multiple Choice Questions");
-  const [difficulty, setDifficulty] = useState<QuizDifficulty>("Mixed");
-  const [quizMode, setQuizMode] = useState<QuizMode>("Practice Mode");
-  const [timer, setTimer] = useState<QuizTimer>("No Timer");
+  const [deleteTarget, setDeleteTarget] = useState<PracticeQuiz | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deletingRef = useRef(false);
 
-  const activeDocumentId = documentId || documents[0]?.document_id || "";
+  const activeDocumentId = documentId || "";
   const selectedDocument =
     documents.find((item: DocumentResponse) => item.document_id === activeDocumentId) ?? null;
   const defaultTitle = selectedDocument
@@ -120,8 +131,19 @@ export default function PracticeQuizzesPage() {
 
   async function handleGenerate(event: React.FormEvent) {
     event.preventDefault();
-    if (!activeDocumentId) {
-      pushToast("Choose a syllabus first.", "error");
+    if (generating) return;
+    if (!activeDocumentId || !valid) {
+      pushToast("Select study material first.", "error");
+      return;
+    }
+    const questionCount = Number(questionCountInput);
+    if (
+      !questionCountInput.trim() ||
+      !Number.isInteger(questionCount) ||
+      questionCount < 1 ||
+      questionCount > 30
+    ) {
+      pushToast("Enter a number of questions between 1 and 30.", "error");
       return;
     }
     setGenerating(true);
@@ -132,13 +154,10 @@ export default function PracticeQuizzesPage() {
         scope,
         question_count: questionCount,
         question_type: questionType,
-        difficulty,
-        quiz_mode: quizMode,
-        timer,
       });
       setQuizzes((current) => [created, ...current]);
       await openQuiz(created);
-      pushToast("Practice quiz generated and saved.", "success");
+      pushToast("Quiz generated and saved successfully.", "success");
     } catch (generateError) {
       pushToast(
         generateError instanceof Error
@@ -174,9 +193,11 @@ export default function PracticeQuizzesPage() {
         }
       }
 
-      const result = await submitQuizAttempt(selected.id, cleanAnswers, 
-        quizMode === "Exam Mode" ? 0 : undefined, // time taken would need timer implementation
-        markedForReview
+      const result = await submitQuizAttempt(
+        selected.id,
+        cleanAnswers,
+        undefined,
+        markedForReview,
       );
       setAttempt(result);
       setAttempts((current) => [result, ...current]);
@@ -196,21 +217,40 @@ export default function PracticeQuizzesPage() {
     }
   }
 
-  async function handleDelete() {
-    if (!selected) return;
-    if (!window.confirm(`Delete "${selected.title}"? This cannot be undone.`)) return;
+  function requestDelete(quiz: PracticeQuiz) {
+    setDeleteError(null);
+    setDeleteTarget(quiz);
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setDeleteError(null);
+    const target = deleteTarget;
     try {
-      await deleteQuiz(selected.id);
-      setQuizzes((current) => current.filter((item) => item.id !== selected.id));
-      setSelected(null);
-      setAttempt(null);
-      setAttempts([]);
-      pushToast("Practice quiz deleted.", "success");
-    } catch (deleteError) {
-      pushToast(
-        deleteError instanceof Error ? deleteError.message : "Could not delete the quiz.",
-        "error",
-      );
+      await deleteQuiz(target.id);
+      const deletedIndex = quizzes.findIndex((item) => item.id === target.id);
+      const nextQuizzes = quizzes.filter((item) => item.id !== target.id);
+      setQuizzes(nextQuizzes);
+      if (selected?.id === target.id) {
+        const nextSelected = nextQuizzes[deletedIndex] ?? nextQuizzes[deletedIndex - 1] ?? null;
+        if (nextSelected) {
+          void openQuiz(nextSelected);
+        } else {
+          setSelected(null);
+          setAttempt(null);
+          setAttempts([]);
+          setAnswers({});
+        }
+      }
+      setDeleteTarget(null);
+      pushToast("Quiz deleted successfully.", "success");
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Could not delete the quiz.");
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
     }
   }
 
@@ -230,6 +270,7 @@ export default function PracticeQuizzesPage() {
         title="Practice Quizzes"
         description="Generate MCQ practice from your syllabus, answer online and review explanations. Every attempt is stored so you can track improvement."
       >
+        <StudySelectionBar />
         <div className="space-y-4">
           <section className="rounded-lg border border-border bg-card p-5 sm:p-6">
             <div className="flex items-center gap-2">
@@ -254,15 +295,6 @@ export default function PracticeQuizzesPage() {
               </div>
             ) : (
               <form onSubmit={handleGenerate} className="mt-4 grid gap-3 lg:grid-cols-2">
-                <SyllabusTopicSelector
-                  documents={documents}
-                  value={scope}
-                  onChange={setScope}
-                  documentId={documentId || undefined}
-                  onDocumentChange={setDocument}
-                  label="Syllabus"
-                  showScopeSelector={true}
-                />
                 <StudyField label="Quiz title">
                   <input
                     className={studyInputClass}
@@ -274,12 +306,15 @@ export default function PracticeQuizzesPage() {
                 </StudyField>
                 <StudyField label="Number of questions" hint="1–30 questions.">
                   <input
-                    type="number"
-                    min={1}
-                    max={30}
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
                     className={studyInputClass}
-                    value={questionCount}
-                    onChange={(event) => setQuestionCount(Number(event.target.value))}
+                    value={questionCountInput}
+                    placeholder="10"
+                    onChange={(event) =>
+                      setQuestionCountInput(sanitizeQuestionCount(event.target.value))
+                    }
                   />
                 </StudyField>
                 <StudyField label="Question type">
@@ -294,49 +329,14 @@ export default function PracticeQuizzesPage() {
                     <option value="Mixed">Mixed</option>
                   </select>
                 </StudyField>
-                <StudyField label="Difficulty">
-                  <select
-                    className={studyInputClass}
-                    value={difficulty}
-                    onChange={(event) => setDifficulty(event.target.value as QuizDifficulty)}
-                  >
-                    <option value="Easy">Easy</option>
-                    <option value="Medium">Medium</option>
-                    <option value="Hard">Hard</option>
-                    <option value="Mixed">Mixed</option>
-                  </select>
-                </StudyField>
-                <StudyField label="Quiz mode">
-                  <select
-                    className={studyInputClass}
-                    value={quizMode}
-                    onChange={(event) => setQuizMode(event.target.value as QuizMode)}
-                  >
-                    <option value="Practice Mode">Practice Mode</option>
-                    <option value="Exam Mode">Exam Mode</option>
-                  </select>
-                </StudyField>
-                <StudyField label="Timer">
-                  <select
-                    className={studyInputClass}
-                    value={timer}
-                    onChange={(event) => setTimer(event.target.value as QuizTimer)}
-                  >
-                    <option value="No Timer">No Timer</option>
-                    <option value="5 Minutes">5 Minutes</option>
-                    <option value="10 Minutes">10 Minutes</option>
-                    <option value="15 Minutes">15 Minutes</option>
-                    <option value="30 Minutes">30 Minutes</option>
-                  </select>
-                </StudyField>
                 <div className="lg:col-span-2">
-                  <button type="submit" className={studyButtonClass} disabled={generating}>
+                  <button type="submit" className={studyButtonClass} disabled={!valid || generating}>
                     {generating ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
                       <Sparkles className="h-4 w-4" />
                     )}
-                    {generating ? "Writing questions…" : "Generate and save quiz"}
+                    {generating ? "Generating quiz..." : "Generate and save quiz"}
                   </button>
                 </div>
               </form>
@@ -366,26 +366,42 @@ export default function PracticeQuizzesPage() {
             ) : (
               <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
                 {quizzes.map((quiz) => (
-                  <button
+                  <div
                     key={quiz.id}
-                    type="button"
-                    onClick={() => void openQuiz(quiz)}
-                    className={`min-w-[200px] rounded-lg border p-3 text-left transition ${
+                    className={`relative min-w-[210px] max-w-[260px] shrink-0 rounded-lg border transition ${
                       selected?.id === quiz.id
                         ? "border-foreground bg-muted"
                         : "border-border bg-muted/40 hover:border-foreground/25"
                     }`}
                   >
-                    <span className="block truncate text-sm font-semibold text-foreground">
-                      {quiz.title}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-muted-foreground">
-                      {quiz.questions.length} questions · {quiz.generation_source}
-                    </span>
-                    <span className="mt-1 block text-[11px] text-foreground">
-                      {formatStudyDateTime(quiz.created_at)}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void openQuiz(quiz)}
+                      className="w-full p-3 pr-10 text-left"
+                    >
+                      <span className="block truncate text-sm font-semibold text-foreground">
+                        {quiz.title}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-muted-foreground">
+                        {quiz.questions.length} questions · {quiz.generation_source}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-foreground">
+                        {formatStudyDateTime(quiz.created_at)}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        requestDelete(quiz);
+                      }}
+                      aria-label={`Delete ${quiz.title}`}
+                      title="Delete"
+                      className="absolute right-1.5 top-1.5 inline-flex h-8 w-8 items-center justify-center rounded-[6px] text-[#64748B] transition-colors hover:bg-[#FEF2F2] hover:text-[#DC2626] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626]/40"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -393,6 +409,7 @@ export default function PracticeQuizzesPage() {
 
           {selected ? (
             <section className="rounded-lg border border-border bg-card p-5">
+              <SavedStudySource documentId={selected.document_id} units={selected.questions.map((item) => item.unit_number)} />
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h2 className="type-card-title text-foreground">{selected.title}</h2>
@@ -431,7 +448,7 @@ export default function PracticeQuizzesPage() {
                   <button
                     type="button"
                     className="inline-flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs font-medium text-destructive transition hover:bg-destructive/10"
-                    onClick={() => void handleDelete()}
+                    onClick={() => requestDelete(selected)}
                   >
                     <Trash2 className="h-4 w-4" /> Delete quiz
                   </button>
@@ -511,6 +528,20 @@ export default function PracticeQuizzesPage() {
             </section>
           ) : null}
         </div>
+        <DeleteConfirmDialog
+          open={Boolean(deleteTarget)}
+          title="Delete Quiz?"
+          itemName={deleteTarget?.title ?? ""}
+          deleting={deleting}
+          error={deleteError}
+          onCancel={() => {
+            if (!deleting) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
+          }}
+          onConfirm={() => void confirmDelete()}
+        />
       </DashboardShell>
     </RequireAuth>
   );

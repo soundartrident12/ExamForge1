@@ -48,3 +48,32 @@ def decode_logo_data(logo_data: str | None) -> bytes | None:
     except (ValueError, TypeError):
         return None
     return decoded or None
+
+
+def normalise_logo_data(logo_data: str | None) -> str | None:
+    """Validate a client-supplied logo data URL and return canonical text.
+
+    Raises ValueError when the encoded image is oversized or unsupported.
+    """
+    if not logo_data:
+        return None
+    value = logo_data.strip()
+    if not value:
+        return None
+    if value.startswith("data:"):
+        _, separator, payload = value.partition(",")
+        if not separator or ";base64" not in value[: value.find(",")]:
+            raise ValueError("Logo must be a base64 PNG, JPG/JPEG, or WEBP image.")
+        value = payload
+    try:
+        contents = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Logo image data is not valid base64.") from exc
+    if not contents:
+        return None
+    if len(contents) > MAX_LOGO_BYTES:
+        raise ValueError("Logo exceeds the 2 MB limit. Choose a smaller image.")
+    mime_type = detect_logo_mime(contents)
+    if mime_type is None:
+        raise ValueError("Logo must be a PNG, JPG/JPEG, or WEBP image.")
+    return encode_logo_data(contents, mime_type)

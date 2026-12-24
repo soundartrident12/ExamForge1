@@ -83,9 +83,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await logoutTeacher();
     } finally {
+      if (teacher) {
+        try { sessionStorage.removeItem("examforge:study-selection:v2:" + teacher.id); } catch { /* Storage is optional. */ }
+      }
       setTeacher(null);
     }
-  }, []);
+  }, [teacher]);
 
   const value = useMemo(
     () => ({ teacher, loading, signIn, signUp, signOut, refresh, setTeacher }),

@@ -12,6 +12,49 @@ from pathlib import Path
 PASSWORD = "study-password-123"
 
 
+def test_timetable_preserves_short_tasks_and_rejects_incomplete_schedules(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import pytest
+    from fastapi import HTTPException
+    import study_service
+    from study_schemas import ScheduleGenerateRequest
+
+    document_id = uuid.uuid4()
+    teacher_id = uuid.uuid4()
+    plan_id = uuid.uuid4()
+    tasks = [
+        SimpleNamespace(
+            unit_number=1, unit_title="Unit 1", topic_title=title,
+            subtopic_title=None, target_minutes=minutes, priority="High",
+            kind="study", explanation="", position=position, status="pending",
+        )
+        for position, (title, minutes) in enumerate([("Short task", 4), ("Next task", 20)])
+    ]
+    monkeypatch.setattr(study_service, "load_study_document", AsyncMock(return_value=SimpleNamespace(id=document_id)))
+    monkeypatch.setattr(study_service, "_load_plan", AsyncMock(return_value=SimpleNamespace(document_id=document_id, tasks=tasks)))
+    monkeypatch.setattr(study_service, "_schedule_out", lambda row: row.sessions)
+    session = SimpleNamespace(add=Mock(), commit=AsyncMock(), refresh=AsyncMock())
+    payload = ScheduleGenerateRequest(
+        document_id=document_id, plan_id=plan_id, title="Test timetable",
+        start_date=_date(), days=1, daily_start="09:00", daily_end="10:00",
+        break_minutes=10,
+    )
+
+    sessions = asyncio.run(study_service.create_schedule(session, teacher_id, payload))
+    assert [(item["topic_title"], item["start_time"], item["end_time"]) for item in sessions] == [
+        ("Short task", "09:00", "09:04"),
+        ("Next task", "09:14", "09:34"),
+    ]
+
+    session.add.reset_mock()
+    with pytest.raises(HTTPException, match="cannot fit all plan tasks"):
+        asyncio.run(study_service.create_schedule(session, teacher_id, payload.model_copy(update={"daily_end": "09:05"})))
+    session.add.assert_not_called()
+
+
 def _unique_email(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:10]}@example.com"
 
@@ -274,6 +317,29 @@ def test_study_schedule_and_revision_lifecycle(client, sample_pdf_path: Path) ->
     assert plan_response.status_code == 201, plan_response.text
     plan_id = plan_response.json()["id"]
 
+    # A short first task must not prevent the remaining tasks from being scheduled.
+    first_task = plan_response.json()["tasks"][0]
+    shortened = client.patch(
+        f"/api/study/plans/{plan_id}/tasks/{first_task['id']}",
+        json={"target_minutes": 4},
+    )
+    assert shortened.status_code == 200, shortened.text
+
+    too_short = client.post(
+        "/api/study/schedules/generate",
+        json={
+            "document_id": document_id,
+            "plan_id": plan_id,
+            "title": "Insufficient timetable",
+            "start_date": _date(),
+            "days": 1,
+            "daily_start": "09:00",
+            "daily_end": "09:05",
+            "break_minutes": 0,
+        },
+    )
+    assert too_short.status_code == 422, too_short.text
+
     schedule = client.post(
         "/api/study/schedules/generate",
         json={
@@ -291,6 +357,8 @@ def test_study_schedule_and_revision_lifecycle(client, sample_pdf_path: Path) ->
     schedule_body = schedule.json()
     schedule_id = schedule_body["id"]
     assert schedule_body["sessions"]
+    assert schedule_body["sessions"][0]["start_time"] == "09:00"
+    assert schedule_body["sessions"][0]["end_time"] == "09:04"
     assert all(
         session["end_time"] > session["start_time"]
         for session in schedule_body["sessions"]
